@@ -50,7 +50,7 @@ const SCORE_WINDOW_SECONDS = 30;
 const TURN_MAIN_SECONDS = 60;
 const TURN_EXTRA_SECONDS = 30;
 const ROUND_RESULT_SECONDS = 8;
-const REJOIN_LOCK_SCORE = 79;
+const REJOIN_LOCK_SCORE = 80;
 const MAX_REJOINS_PER_MATCH = 1;
 
 function normaliseTableSize(value) {
@@ -95,6 +95,7 @@ function buildDeck(offset = 0) {
     suit: 'JOKER',
     isJoker: true,
   });
+  deck.push({ id: `JKR_${offset}_2`, rank: 'JKR', suit: 'JOKER', isJoker: true });
   return deck;
 }
 
@@ -285,7 +286,7 @@ function rejoinOfferFor(game, playerId) {
   else if (game.rejoinDeclinedPlayerIds?.has(playerId)) reason = 'You declined this rejoin opportunity.';
   else if (game.state !== 'round_over' || !game.rejoinEndsAt || Date.now() >= game.rejoinEndsAt) reason = 'The between-round rejoin window is closed.';
   else if (!isEliminated(game, playerId)) reason = 'You are not eliminated.';
-  else if (!rejoinCandidates(game).includes(playerId)) reason = 'Every remaining active player must be below 79 points.';
+  else if (!rejoinCandidates(game).includes(playerId)) reason = 'Every remaining active player must be below 80 points.';
   return { available: !reason, reason, currentScore: Number(game.scoresByPlayerId[playerId] || 0),
     score: reason ? null : rejoinStartingScore(game), fee: game.entryFee || 0,
     remaining: Math.max(0, MAX_REJOINS_PER_MATCH - count), endsAt: game.rejoinEndsAt || null,
@@ -2084,7 +2085,7 @@ function scheduleGameStart(code) {
 }
 
 app.get('/', (req, res) => {
-res.json({ ok: true, service: 'Star Rummy multiplayer', version: '1.7.51', walletCredentialsConfigured:walletConfigurationStatus().configured, playBillingConfigured: billingConfigured(), playScoreLimit: 101, rejoinLockScore: 79, maxRejoins: 1, autoDropMissedTurns: autoDropThreshold(), rooms: Object.keys(rooms).length });
+res.json({ ok: true, service: 'Star Rummy multiplayer', version: '1.7.51', walletCredentialsConfigured:walletConfigurationStatus().configured, playBillingConfigured: billingConfigured(), playScoreLimit: 101, rejoinLockScore: 80, maxRejoins: 1, autoDropMissedTurns: autoDropThreshold(), rooms: Object.keys(rooms).length });
 });
 
 io.on('connection', (socket) => {

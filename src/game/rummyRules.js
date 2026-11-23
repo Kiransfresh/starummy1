@@ -1,14 +1,37 @@
 const HIGH_CARDS = new Set(['A', '10', 'J', 'Q', 'K'])
+const VALID_RANKS = new Set(['A','2','3','4','5','6','7','8','9','10','J','Q','K'])
+const SUIT_KEYS = { '♠':'S', '♥':'H', '♦':'D', '♣':'C', S:'S', H:'H', D:'D', C:'C' }
+const normalizedRank = rank => String(rank ?? '').trim().toUpperCase()
+const normalizedSuit = suit => SUIT_KEYS[String(suit ?? '').trim().toUpperCase()]
+
+function hasValidNaturalCardShape(card) {
+  return !!card && !isPrintedJoker(card) && VALID_RANKS.has(normalizedRank(card.rank)) && !!normalizedSuit(card.suit)
+}
+
+function hasUniqueCardIds(cards, requireIds = false) {
+  const ids = new Set()
+  for (const card of cards) {
+    if (!card || typeof card !== 'object') return false
+    if (card.id == null || String(card.id).trim() === '') {
+      if (requireIds) return false
+      continue
+    }
+    const id = String(card.id)
+    if (ids.has(id)) return false
+    ids.add(id)
+  }
+  return true
+}
 
 export function isPrintedJoker(card) {
-  return !!card && (card.isJoker === true || card.rank === 'JKR' || card.suit === 'JOKER' || card.suit === '🃏')
+  return !!card && (card.isJoker === true || normalizedRank(card.rank) === 'JKR' || normalizedRank(card.suit) === 'JOKER' || card.suit === '🃏')
 }
 
 export function getWildJokerRank(wildJoker = null) {
   if (!wildJoker) return null
   // Standard Indian-rummy handling: when the printed joker is selected as
   // the joker indicator, all Aces act as wild jokers for that round.
-  return isPrintedJoker(wildJoker) ? 'A' : wildJoker.rank
+  return isPrintedJoker(wildJoker) ? 'A' : normalizedRank(wildJoker.rank)
 }
 
 export function isWildJoker(card, wildJoker = null) {
@@ -17,7 +40,7 @@ export function isWildJoker(card, wildJoker = null) {
   // The current round indicator is authoritative. A stale isWildJoker flag from
   // an older deal must never turn a different rank into a joker. The flag is
   // only a display fallback when no indicator object was supplied.
-  if (wildRank) return String(card.rank) === String(wildRank)
+  if (wildRank) return normalizedRank(card.rank) === wildRank
   return card.isWildJoker === true
 }
 
@@ -26,7 +49,7 @@ export function selectWildJokerIndex(cards = [], random = Math.random) {
   const eligible = []
   for (let index = 0; index < cards.length; index += 1) {
     const card = cards[index]
-    if (isPrintedJoker(card) || ['A','2','3','4','5','6','7','8','9','10','J','Q','K'].includes(String(card?.rank))) {
+    if (isPrintedJoker(card) || hasValidNaturalCardShape(card)) {
       eligible.push(index)
     }
   }
@@ -48,13 +71,14 @@ export function canPickFromOpenPile(card, wildJoker = null, allowInitialJoker = 
 
 export function getCardPoints(card, wildJoker = null) {
   if (!card || isJokerCard(card, wildJoker)) return 0
-  if (HIGH_CARDS.has(String(card.rank))) return 10
+  if (HIGH_CARDS.has(normalizedRank(card.rank))) return 10
   // Rank, never a supplied/display points field, determines the penalty.
   const rank = Number(card.rank)
   return Number.isInteger(rank) && rank >= 2 && rank <= 9 ? rank : 0
 }
 
 function rankNumber(rank, aceHigh = false) {
+  rank = normalizedRank(rank)
   if (rank === 'A') return aceHigh ? 14 : 1
   if (rank === 'J') return 11
   if (rank === 'Q') return 12
@@ -63,8 +87,8 @@ function rankNumber(rank, aceHigh = false) {
 }
 
 function canFormSequence(naturals, jokerCount) {
-  if (!naturals.length) return false
-  if (new Set(naturals.map(card => card.suit)).size !== 1) return false
+  if (!naturals.length || !naturals.every(hasValidNaturalCardShape)) return false
+  if (new Set(naturals.map(card => normalizedSuit(card.suit))).size !== 1) return false
 
   const groupSize = naturals.length + jokerCount
   if (groupSize < 3 || groupSize > 13) return false
@@ -86,7 +110,8 @@ function canFormSequence(naturals, jokerCount) {
 
 export function evaluateMeld(cards, wildJoker = null) {
   const group = Array.isArray(cards) ? cards.filter(Boolean) : []
-  if (group.length < 3) return null
+  if (group.length < 3 || group.length > 13 || !hasUniqueCardIds(group)) return null
+  if (!group.every(card => isPrintedJoker(card) || hasValidNaturalCardShape(card))) return null
 
   const printed = group.filter(isPrintedJoker)
   const wild = group.filter(card => isWildJoker(card, wildJoker))
@@ -104,8 +129,8 @@ export function evaluateMeld(cards, wildJoker = null) {
   }
 
   if (group.length <= 4 && naturals.length > 0) {
-    const ranks = new Set(naturals.map(card => card.rank))
-    const suits = new Set(naturals.map(card => card.suit))
+    const ranks = new Set(naturals.map(card => normalizedRank(card.rank)))
+    const suits = new Set(naturals.map(card => normalizedSuit(card.suit)))
     if (ranks.size === 1 && suits.size === naturals.length) {
       return { type: 'set', sequence: false, pure: false }
     }
@@ -313,11 +338,11 @@ export function validate101Declaration(hand, wildJoker = null) {
     return { valid: false, reason: 'A declaration must contain exactly 13 cards.' }
   }
 
-  const ids = hand.filter(card => card?.id != null).map(card => String(card.id))
-  if (new Set(ids).size !== ids.length) return { valid:false, reason:'Every physical card must be accounted for exactly once.' }
+  if (!hasUniqueCardIds(hand, true)) return { valid:false, reason:'Every physical card must have a unique card ID.' }
   const copies = new Map()
   for (const card of hand) {
-    const key = isPrintedJoker(card) ? 'printed' : `${card.rank}:${card.suit}`
+    if (!isPrintedJoker(card) && !hasValidNaturalCardShape(card)) return { valid:false, reason:'The hand contains an invalid rank or suit.' }
+    const key = isPrintedJoker(card) ? 'printed' : `${normalizedRank(card.rank)}:${normalizedSuit(card.suit)}`
     copies.set(key, (copies.get(key) || 0) + 1)
     if (copies.get(key) > (key === 'printed' ? 4 : 2)) return { valid:false, reason:'This hand contains more card copies than the two decks allow.' }
   }
@@ -358,9 +383,9 @@ export function validate101Declaration(hand, wildJoker = null) {
 }
 
 export function findDeclarationDiscard(hand, wildJoker = null) {
-  if (!Array.isArray(hand) || hand.length !== 14) return null
+  if (!Array.isArray(hand) || hand.length !== 14 || !hasUniqueCardIds(hand, true)) return null
   for (const card of hand) {
-    const remaining = hand.filter(candidate => candidate.id !== card.id)
+    const remaining = hand.filter(candidate => String(candidate.id) !== String(card.id))
     if (remaining.length === 13 && validate101Declaration(remaining, wildJoker).valid) return card
   }
   return null
