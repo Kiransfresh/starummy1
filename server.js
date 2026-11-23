@@ -15,7 +15,7 @@ function canTakeInitialOpenJoker(game, playerId) {
   return acceptsTurnMoves(game) && game.initialOpenJokerAvailable === true
     && game.drawnPlayerIds?.size === 0 && game.initialOpenJokerPlayerId === playerId
     && game.players[game.turnIndex]?.playerId === playerId
-    && top?.id === game.initialOpenCardId;
+    && top?.id === game.initialOpenCardId && !game.lockedJokerIds?.has(String(top?.id));
 }
 
 
@@ -320,6 +320,19 @@ function withWalletIdentity(socket, handler) {
     socket.walletUid = uid;
     return handler(payload, ack);
   };
+}
+
+function withRoomSubscription(socket, handler) {
+  return withWalletIdentity(socket, async (payload, ack) => {
+    try {
+      if (!socket.walletUid) throw Object.assign(new Error('Sign in and activate a subscription before entering a room.'), {code:'SUBSCRIPTION_REQUIRED'});
+      const wallet = await loadRejoinWallet();
+      await wallet.requireRoomSubscription(socket.walletUid);
+      return handler(payload, ack);
+    } catch (error) {
+      ack?.({ok:false,code:error.code === 'SUBSCRIPTION_REQUIRED' ? error.code : 'SUBSCRIPTION_CHECK_FAILED',message:error.code === 'SUBSCRIPTION_REQUIRED' ? error.message : 'Unable to verify your subscription. Please retry.'});
+    }
+  });
 }
 
 function confirmRejoinState(code, game, actor, score, receipt = null) {
@@ -689,6 +702,7 @@ function dealRound(game, incrementRound = true) {
   // The first turn still begins with the active player on the dealer's right.
   const firstTurn = nextPlayableIndex(game, Number.isInteger(game.dealerIndex) ? game.dealerIndex : -1);
   game.turnIndex = firstTurn >= 0 ? firstTurn : (game.dealerIndex >= 0 ? game.dealerIndex : 0);
+  game.firstTurnPlayerId = game.players[game.turnIndex]?.playerId || null;
   game.initialOpenJokerAvailable = true;
   game.initialOpenJokerPlayerId = game.players[game.turnIndex]?.playerId || null;
   game.initialOpenCardId = firstDiscard?.id ?? null;
@@ -710,6 +724,8 @@ function publicPlayers(players) {
 
 function recordPlayerDiscard(game, playerId, card) {
   if (!game || !playerId || !card) return;
+  game.lockedJokerIds ||= new Set();
+  if (ruleIsJokerCard(card, game.wildJoker)) game.lockedJokerIds.add(String(card.id));
   if (!game.discardHistoryByPlayerId) game.discardHistoryByPlayerId = {};
   if (!Array.isArray(game.discardHistoryByPlayerId[playerId])) game.discardHistoryByPlayerId[playerId] = [];
   game.discardHistoryByPlayerId[playerId].push(card);
@@ -842,7 +858,7 @@ function buildSnapshot(game, forPlayerId) {
   return {
     players: playerMeta,
     hand: game.handsByPlayerId[forPlayerId] || [],
-    discardPile: game.discardPile,
+    discardPile: game.discardPile.map(card => ({...card,openPickupLocked:game.lockedJokerIds?.has(String(card.id)) || false})),
     deckSize: game.deck.length,
     wildJoker: game.wildJoker || null,
     turnIndex: game.turnIndex,
@@ -880,7 +896,8 @@ function buildSnapshot(game, forPlayerId) {
     requiredScorePlayerIds: scoreWindowRequiredPlayerIds(game),
     submittedScorePlayerIds: [...(game.submittedScorePlayerIds || new Set())],
     declaredPlayerIds: [...(game.declaredPlayerIds || new Set())],
-    firstCardDeclarationAvailable: acceptsTurnMoves(game) && game.drawnPlayerIds?.size === 0,
+    firstCardDeclarationAvailable: acceptsTurnMoves(game) && game.drawnPlayerIds?.size === 0
+      && (!game.firstTurnPlayerId || game.firstTurnPlayerId === forPlayerId),
     canPickInitialOpenJoker: canTakeInitialOpenJoker(game, forPlayerId),
     rejoinCandidatePlayerIds: game.state === 'round_over' ? [...(game.rejoinCandidatePlayerIds || [])] : [],
     rejoinStartingScore: game.state === 'round_over' && game.rejoinCandidatePlayerIds?.length ? rejoinStartingScore(game) : null,
@@ -1252,7 +1269,8 @@ function beginDeclarationWindow(code, actor, cardId) {
   }
 
   const hand = game.handsByPlayerId[actor.playerId] || [];
-  if (hand.length === 13 && !cardId && game.drawnPlayerIds.size === 0) {
+  if (hand.length === 13 && !cardId && game.drawnPlayerIds.size === 0
+    && (!game.firstTurnPlayerId || actor.playerId === game.firstTurnPlayerId)) {
     const verdict = validateDeclaration(hand, game.wildJoker);
     if (!verdict.valid) return { ok: false, message: `Initial 13 cards are not a valid declaration: ${verdict.reason}` };
     game.state = 'score_window';
@@ -2085,7 +2103,7 @@ function scheduleGameStart(code) {
 }
 
 app.get('/', (req, res) => {
-res.json({ ok: true, service: 'Star Rummy multiplayer', version: '1.7.51', walletCredentialsConfigured:walletConfigurationStatus().configured, playBillingConfigured: billingConfigured(), playScoreLimit: 101, rejoinLockScore: 80, maxRejoins: 1, autoDropMissedTurns: autoDropThreshold(), rooms: Object.keys(rooms).length });
+res.json({ ok: true, service: 'Star Rummy multiplayer', version: '1.7.52', walletCredentialsConfigured:walletConfigurationStatus().configured, playBillingConfigured: billingConfigured(), playScoreLimit: 101, rejoinLockScore: 80, maxRejoins: 1, autoDropMissedTurns: autoDropThreshold(), rooms: Object.keys(rooms).length });
 });
 
 io.on('connection', (socket) => {
@@ -2109,7 +2127,7 @@ io.on('connection', (socket) => {
     } finally { socket.playPurchaseBusy = false; }
   });
 
-  socket.on('register_room', withWalletIdentity(socket, (payload = {}, ack) => {
+  socket.on('register_room', withRoomSubscription(socket, (payload = {}, ack) => {
     const code = normaliseCode(payload.code);
     const playerId = String(payload.playerId || '').trim();
     const playerName = String(payload.playerName || 'Host').trim().slice(0, 40) || 'Host';
@@ -2176,7 +2194,7 @@ io.on('connection', (socket) => {
     ack?.({ ok: true, ...response });
   });
 
-  socket.on('join_room', withWalletIdentity(socket, (payload = {}, ack) => {
+  socket.on('join_room', withRoomSubscription(socket, (payload = {}, ack) => {
     const code = normaliseCode(payload.code);
     const playerId = String(payload.playerId || '').trim();
     const playerName = String(payload.playerName || 'Player').trim().slice(0, 40) || 'Player';
@@ -2454,7 +2472,7 @@ io.on('connection', (socket) => {
         return;
       }
       const openCard = game.discardPile[game.discardPile.length - 1];
-      if (ruleIsJokerCard(openCard, game.wildJoker) && !canTakeInitialOpenJoker(game, actor.playerId)) {
+      if (game.lockedJokerIds?.has(String(openCard.id)) || ruleIsJokerCard(openCard, game.wildJoker) && !canTakeInitialOpenJoker(game, actor.playerId)) {
         const response = { ok: false, message: 'Joker cannot be picked from the open deck. Draw from the closed deck.' };
         socket.emit('game_error', response);
         ack?.(response);

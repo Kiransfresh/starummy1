@@ -120,6 +120,7 @@ export function drawFromDiscard(game, playerIdx) {
   const g = deepCopy(game)
   if (g.discardPile.length === 0) return game
   const top = g.discardPile[g.discardPile.length - 1]
+  if (g.lockedJokerIds?.includes(top.id)) return game
   const initialAllowed = playerIdx === 0 && g.initialOpenJokerAvailable === true && top.id === g.initialOpenCardId
   if (!canPickFromOpenPile(top, g.wildJoker, initialAllowed)) return game
   const card = g.discardPile.pop()

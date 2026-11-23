@@ -66,7 +66,7 @@ export function isJokerCard(card, wildJoker = null) {
 export function canPickFromOpenPile(card, wildJoker = null, allowInitialJoker = false) {
   // Only the starting player may take the initially exposed joker on their
   // first draw. Callers derive this permission from authoritative round state.
-  return !!card && (!isJokerCard(card, wildJoker) || allowInitialJoker === true)
+  return !!card && !card.openPickupLocked && (!isJokerCard(card, wildJoker) || allowInitialJoker === true)
 }
 
 export function getCardPoints(card, wildJoker = null) {

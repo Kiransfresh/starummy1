@@ -4,6 +4,7 @@ import { getAuth } from 'firebase-admin/auth'
 import { FieldValue, getFirestore } from 'firebase-admin/firestore'
 import { distributableTokens } from './splitRules.js'
 import { resolveWalletCredential } from './firebaseCredentials.js'
+import { assertRoomSubscription } from './roomSubscription.js'
 
 // Token-only wallet. No cash, withdrawals or redeemable prizes are supported.
 export function firebaseApp() {
@@ -24,6 +25,11 @@ export async function verifyWalletIdentity(idToken) {
   // Firebase still verifies the token signature, issuer, audience and expiry.
   const decoded = await getAuth(firebaseApp()).verifyIdToken(idToken)
   return decoded.uid
+}
+
+export async function requireRoomSubscription(uid) {
+  const profile = await getFirestore(firebaseApp()).collection('users').doc(uid).get()
+  assertRoomSubscription(profile.exists ? profile.data() : null)
 }
 
 export function rejoinTransactionId(matchId, playerId) {
