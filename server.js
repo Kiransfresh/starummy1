@@ -1,4 +1,5 @@
 /* eslint-env node */
+import { roomAvatar } from './server/roomAvatar.js';
 import express from 'express';
 import { createServer } from 'http';
 import { Server } from 'socket.io';
@@ -719,6 +720,7 @@ function publicPlayers(players) {
     id: p.id,
     playerId: p.playerId,
     name: p.name,
+    avatar: p.avatar || null,
     connected: p.connected !== false,
     seatIndex: p.seatIndex ?? null,
     rankOrder: p.rankOrder ?? null,
@@ -807,6 +809,7 @@ function bindPlayerSocket(code, player, socket) {
     if (gamePlayer) {
       gamePlayer.id = socket.id;
       gamePlayer.connected = true;
+      gamePlayer.avatar = player.avatar || null;
     }
   }
 }
@@ -837,6 +840,7 @@ function buildSnapshot(game, forPlayerId) {
     id: p.id,
     playerId: p.playerId,
     name: p.name,
+    avatar: p.avatar || null,
     connected: p.connected !== false,
     seatIndex: p.seatIndex ?? game.players.indexOf(p),
     rankOrder: p.rankOrder ?? null,
@@ -2111,7 +2115,7 @@ function scheduleGameStart(code) {
 }
 
 app.get('/', (req, res) => {
-res.json({ ok: true, service: 'Star Rummy multiplayer', version: '1.7.58', walletCredentialsConfigured:walletConfigurationStatus().configured, playBillingConfigured: billingConfigured(), playScoreLimit: 101, rejoinLockScore: 80, maxRejoins: 1, autoDropMissedTurns: autoDropThreshold(), rooms: Object.keys(rooms).length });
+res.json({ ok: true, service: 'Star Rummy multiplayer', version: '1.7.59', walletCredentialsConfigured:walletConfigurationStatus().configured, playBillingConfigured: billingConfigured(), playScoreLimit: 101, rejoinLockScore: 80, maxRejoins: 1, autoDropMissedTurns: autoDropThreshold(), rooms: Object.keys(rooms).length });
 });
 
 io.on('connection', (socket) => {
@@ -2166,6 +2170,7 @@ io.on('connection', (socket) => {
         existing.players.unshift(hostPlayer);
       }
       hostPlayer.name = playerName;
+      if (Object.hasOwn(payload, 'avatar')) hostPlayer.avatar = roomAvatar(payload.avatar);
       bindPlayerSocket(code, hostPlayer, socket);
       existing.host = socket.id;
       if (entryFee > 0) existing.entryFee = entryFee;
@@ -2184,7 +2189,7 @@ io.on('connection', (socket) => {
       entryFee,
       tableSize,
       minPlayers,
-      players: [{ id: socket.id, playerId, name: playerName, connected: true, walletUid: socket.walletUid || null }],
+      players: [{ id: socket.id, playerId, name: playerName, connected: true, avatar: roomAvatar(payload.avatar), walletUid: socket.walletUid || null }],
     };
     socket.join(code);
     socket.emit('room_registered', { code, resumed: false });
@@ -2254,6 +2259,7 @@ io.on('connection', (socket) => {
       player.name = playerName;
     }
 
+    if (Object.hasOwn(payload, 'avatar')) player.avatar = roomAvatar(payload.avatar);
     bindPlayerSocket(code, player, socket);
     emitRoomUpdate(code);
     socket.emit('room_joined', { code });
