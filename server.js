@@ -1020,6 +1020,7 @@ function buildRoundResult(code, game, forPlayerId, details = {}) {
       id: player.id,
       playerId: player.playerId,
       name: player.name,
+      avatar: player.avatar || null,
       connected: player.connected !== false,
       seatIndex: player.seatIndex ?? game.players.indexOf(player),
       rankOrder: player.rankOrder ?? null,
@@ -2115,7 +2116,7 @@ function scheduleGameStart(code) {
 }
 
 app.get('/', (req, res) => {
-res.json({ ok: true, service: 'Star Rummy multiplayer', version: '1.7.59', walletCredentialsConfigured:walletConfigurationStatus().configured, playBillingConfigured: billingConfigured(), playScoreLimit: 101, rejoinLockScore: 80, maxRejoins: 1, autoDropMissedTurns: autoDropThreshold(), rooms: Object.keys(rooms).length });
+res.json({ ok: true, service: 'Star Rummy multiplayer', version: '1.7.60', walletCredentialsConfigured:walletConfigurationStatus().configured, playBillingConfigured: billingConfigured(), playScoreLimit: 101, rejoinLockScore: 80, maxRejoins: 1, autoDropMissedTurns: autoDropThreshold(), rooms: Object.keys(rooms).length });
 });
 
 io.on('connection', (socket) => {
@@ -2314,6 +2315,22 @@ io.on('connection', (socket) => {
 
     socket.emit('room_rejoined', { code });
     ack?.({ ok: true, code, inGame: restored.inGame, startPhase: room.startSequence?.phase || null });
+  }));
+
+  socket.on('update_room_avatar', withWalletIdentity(socket, (payload = {}, ack) => {
+    const code = normaliseCode(payload.code);
+    const room = rooms[code];
+    const player = room?.players.find(p => p.playerId === payload.playerId && p.id === socket.id && p.walletUid && p.walletUid === socket.walletUid && !p.hasLeft);
+    if (!player) { ack?.({ok:false,message:'No active room seat.'}); return; }
+    const avatar = roomAvatar(payload.avatar);
+    if (!avatar) { ack?.({ok:false,message:'Choose a supported avatar.'}); return; }
+    player.avatar = avatar;
+    const game = games[code];
+    const current = game?.players.find(p => p.playerId === player.playerId);
+    if (current) current.avatar = avatar;
+    emitRoomUpdate(code);
+    if (game) for (const viewer of game.players) sendGameStateToPlayer(code, viewer);
+    ack?.({ok:true});
   }));
 
   socket.on('request_game_state', (payload = {}, ack) => {

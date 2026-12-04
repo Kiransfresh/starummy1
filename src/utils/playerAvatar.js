@@ -1,6 +1,8 @@
 export const AVATAR_CHARACTERS = Object.freeze([
   { id: 'ace', name: 'The Ace' }, { id: 'ruby', name: 'Ruby' }, { id: 'royal', name: 'Royal' },
   { id: 'sage', name: 'The Sage' }, { id: 'nova', name: 'Nova' }, { id: 'mira', name: 'Mira' },
+  { id: 'warrior', name: 'The Warrior' }, { id: 'phantom', name: 'The Phantom' }, { id: 'legend', name: 'The Legend' },
+  { id: 'boss', name: 'The Boss' }, { id: 'luna', name: 'Luna' }, { id: 'knight', name: 'The Knight' },
 ])
 export const MAX_AVATAR_LENGTH = 12288
 
