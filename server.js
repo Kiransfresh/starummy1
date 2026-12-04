@@ -7,7 +7,7 @@ import { publicPagesRouter } from './server/publicPages.js';
 import { billingConfigured, verifyAndCreditPlayPurchase } from './server/playBilling.js';
 import { roomFundingFailure, walletConfigurationStatus } from './server/firebaseCredentials.js';
 import { roomIdentityFailure } from './server/roomIdentityFailure.js';
-import { isPrintedJoker as ruleIsPrintedJoker, isJokerCard as ruleIsJokerCard, validate101Declaration, selectWildJokerIndex, dealOrderAfterDealer, scoreUndeclaredHand, refillTablePiles } from './src/game/rummyRules.js';
+import { isPrintedJoker as ruleIsPrintedJoker, isJokerCard as ruleIsJokerCard, validate101Declaration, selectWildJokerIndex, dealOrderAfterDealer, scoreUndeclaredHand, refillTablePiles, takeClosedPileCard, rankedDropTurnId } from './src/game/rummyRules.js';
 
 
 function canTakeInitialOpenJoker(game, playerId) {
@@ -233,6 +233,12 @@ function nextPlayableIndex(game, fromIndex) {
     if (isRoundActive(game, player) && player.connected !== false) return index;
   }
   return -1;
+}
+
+function nextAfterDrop(game, fromIndex) {
+  const id = rankedDropTurnId(game.dealerRotationPlayerIds || [],
+    activeRoundPlayers(game).filter(player => player.connected !== false).map(player => player.playerId));
+  return id ? game.players.findIndex(player => player.playerId === id) : nextPlayableIndex(game, fromIndex);
 }
 
 function activeRoundPlayers(game) {
@@ -553,7 +559,7 @@ function applyRoundDrop(code, game, actor, reason = 'voluntary') {
     });
     return { ...result, roundOver: true };
   }
-  const nextTurnIndex = nextPlayableIndex(game, game.turnIndex);
+  const nextTurnIndex = nextAfterDrop(game, game.turnIndex);
   if (nextTurnIndex < 0) {
     finishRound(code, { reason: 'no_connected_players', message: 'Round paused because no active player is connected.' });
     return { ...result, roundOver: true };
@@ -1646,7 +1652,9 @@ function removePlayerAfterGrace(code, playerId) {
           const currentStillValid = game.players[game.turnIndex]?.playerId === previousTurnPlayerId
             && isRoundActive(game, game.players[game.turnIndex]);
           if (game.state === 'playing' && !currentStillValid) {
-            const nextIndex = nextPlayableIndex(game, game.turnIndex - 1);
+            const nextIndex = previousTurnPlayerId === playerId
+              ? nextAfterDrop(game, game.turnIndex - 1)
+              : nextPlayableIndex(game, game.turnIndex - 1);
             if (nextIndex >= 0) game.turnIndex = nextIndex;
           }
           broadcastGameState(code);
@@ -2103,7 +2111,7 @@ function scheduleGameStart(code) {
 }
 
 app.get('/', (req, res) => {
-res.json({ ok: true, service: 'Star Rummy multiplayer', version: '1.7.52', walletCredentialsConfigured:walletConfigurationStatus().configured, playBillingConfigured: billingConfigured(), playScoreLimit: 101, rejoinLockScore: 80, maxRejoins: 1, autoDropMissedTurns: autoDropThreshold(), rooms: Object.keys(rooms).length });
+res.json({ ok: true, service: 'Star Rummy multiplayer', version: '1.7.58', walletCredentialsConfigured:walletConfigurationStatus().configured, playBillingConfigured: billingConfigured(), playScoreLimit: 101, rejoinLockScore: 80, maxRejoins: 1, autoDropMissedTurns: autoDropThreshold(), rooms: Object.keys(rooms).length });
 });
 
 io.on('connection', (socket) => {
@@ -2480,18 +2488,16 @@ io.on('connection', (socket) => {
       }
       card = game.discardPile.pop();
     } else {
-      if (game.deck.length === 0) {
-        if (game.discardPile.length <= 1) {
-          const response = { ok: false, message: 'No cards left to draw.' };
-          socket.emit('game_error', response);
-          ack?.(response);
-          return;
-        }
-        const top = game.discardPile.pop();
-        game.deck = shuffle(game.discardPile);
-        game.discardPile = top ? [top] : [];
+      const drawn = takeClosedPileCard(game.deck, game.discardPile, shuffle);
+      if (!drawn) {
+        const response = { ok: false, message: 'No cards left to draw.' };
+        socket.emit('game_error', response);
+        ack?.(response);
+        return;
       }
-      card = game.deck.shift();
+      card = drawn.card;
+      game.deck = drawn.deck;
+      game.discardPile = drawn.discardPile;
     }
 
     if (!card) {

@@ -486,10 +486,23 @@ export function refillTablePiles(deck, discardPile, shuffle) {
     const shuffled = shuffle(deck)
     return { deck: shuffled.slice(1), discardPile: shuffled.slice(0, 1) }
   }
-  if (!deck.length && discardPile.length > 1) {
-    return { deck: shuffle(discardPile.slice(0, -1)), discardPile: discardPile.slice(-1) }
+  if (deck.length <= 1 && discardPile.length > 1) {
+    const recycled = shuffle(discardPile.slice(0, -1))
+    return { deck: [...deck, ...recycled], discardPile: discardPile.slice(-1) }
   }
   return null
+}
+
+// Resolve the stock draw and any resulting refill as one table update.
+export function takeClosedPileCard(deck, discardPile, shuffle, chooseIndex = () => 0) {
+  const before = refillTablePiles(deck, discardPile, shuffle) ?? { deck, discardPile }
+  if (!before.deck.length) return null
+  const index = chooseIndex(before.deck.length)
+  const card = before.deck[index]
+  if (!card) return null
+  const remaining = [...before.deck.slice(0, index), ...before.deck.slice(index + 1)]
+  const after = refillTablePiles(remaining, before.discardPile, shuffle)
+  return { card, ...(after ?? { deck: remaining, discardPile: before.discardPile }) }
 }
 
 export const POOL_101 = Object.freeze({
@@ -499,6 +512,12 @@ export const POOL_101 = Object.freeze({
   invalidDeclaration: 80,
   maxRoundPenalty: 80,
 })
+export function rankedDropTurnId(originalRankedIds, eligibleIds) {
+  if (originalRankedIds.length !== 6) return null
+  const eligible = new Set(eligibleIds)
+  return originalRankedIds.find(id => eligible.has(id)) ?? null
+}
+
 export function dealOrderAfterDealer(seatIds, dealerId) {
   const firstSeat = seatIds.indexOf(dealerId) + 1
   return [...seatIds.slice(firstSeat), ...seatIds.slice(0, firstSeat)]
