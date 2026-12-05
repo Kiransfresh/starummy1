@@ -236,6 +236,25 @@ function nextPlayableIndex(game, fromIndex) {
   return -1;
 }
 
+function openingTurnIndex(game, rotate) {
+  if (rotate && Number.isInteger(game.openingTurnSeat)) {
+    const playable = game.players.flatMap((player, index) =>
+      isRoundActive(game, player) && player.connected !== false
+        ? [{ index, seat: player.seatIndex ?? index }]
+        : []);
+    const nextSeat = playable.reduce((next, player) => {
+      const distance = player.seat > game.openingTurnSeat
+        ? player.seat - game.openingTurnSeat
+        : player.seat - game.openingTurnSeat + MAX_PLAYERS;
+      return !next || distance < next.distance ? { index: player.index, distance } : next;
+    }, null);
+    if (nextSeat) return nextSeat.index;
+  }
+  const dealerIndex = Number.isInteger(game.dealerIndex) ? game.dealerIndex : -1;
+  const firstTurn = nextPlayableIndex(game, dealerIndex);
+  return firstTurn >= 0 ? firstTurn : Math.max(0, dealerIndex);
+}
+
 function nextAfterDrop(game, fromIndex) {
   const id = rankedDropTurnId(game.dealerRotationPlayerIds || [],
     activeRoundPlayers(game).filter(player => player.connected !== false).map(player => player.playerId));
@@ -704,12 +723,12 @@ function dealRound(game, incrementRound = true) {
   game.splitConfirmedPlayerIds = new Set();
   game.lastRoundDetails = null;
 
-  // Roles above determine WHO deals; the existing dealing/turn implementation
-  // is otherwise unchanged, including the first turn on the dealer's right.
-  // The first turn still begins with the active player on the dealer's right.
-  const firstTurn = nextPlayableIndex(game, Number.isInteger(game.dealerIndex) ? game.dealerIndex : -1);
-  game.turnIndex = firstTurn >= 0 ? firstTurn : (game.dealerIndex >= 0 ? game.dealerIndex : 0);
+  // Keep the first hand's toss/dealer rule, then rotate from the previous
+  // opener's fixed seat, independent of dealer, crown and final turn.
+  game.turnIndex = openingTurnIndex(game, previousRoundNumber > 0);
+  game.openingTurnSeat = game.players[game.turnIndex]?.seatIndex ?? game.turnIndex;
   game.firstTurnPlayerId = game.players[game.turnIndex]?.playerId || null;
+  game.lockedJokerIds = new Set(); // Card IDs are reused across hands.
   game.initialOpenJokerAvailable = true;
   game.initialOpenJokerPlayerId = game.players[game.turnIndex]?.playerId || null;
   game.initialOpenCardId = firstDiscard?.id ?? null;
@@ -2116,7 +2135,7 @@ function scheduleGameStart(code) {
 }
 
 app.get('/', (req, res) => {
-res.json({ ok: true, service: 'Star Rummy multiplayer', version: '1.7.60', walletCredentialsConfigured:walletConfigurationStatus().configured, playBillingConfigured: billingConfigured(), playScoreLimit: 101, rejoinLockScore: 80, maxRejoins: 1, autoDropMissedTurns: autoDropThreshold(), rooms: Object.keys(rooms).length });
+res.json({ ok: true, service: 'Star Rummy multiplayer', version: '1.7.61', walletCredentialsConfigured:walletConfigurationStatus().configured, playBillingConfigured: billingConfigured(), playScoreLimit: 101, rejoinLockScore: 80, maxRejoins: 1, autoDropMissedTurns: autoDropThreshold(), rooms: Object.keys(rooms).length });
 });
 
 io.on('connection', (socket) => {
