@@ -98,15 +98,19 @@ test('six-seat room keeps playing after one wrong show, pays both fixed drops on
 test('practice backend validates real cards and uses the same normal points, ignores user-supplied scores, preserves Point 5',()=>{
   const h=harness(2)
   const payload = {
-    roundNumber:1, winnerPlayerId:'w', reason:'valid_declaration', wildJoker:wild,
+    sessionId:"practice-"+"1".repeat(48), roundNumber:1, winnerPlayerId:'w', reason:'valid_declaration', wildJoker:wild,
     players:[{playerId:'w',hand:valid(),previousScore:0,action:'none'},
-      {playerId:'l',hand:raw94(),previousScore:65,action:'none',roundScore:0}],
+      {playerId:'l',hand:raw94(),previousScore:0,action:'none',roundScore:0}],
   }
   const first=h.action(0,'score_practice_round',payload)
   assert.equal(first.ok,true)
-  assert.equal(first.players[1].totalScore,145)
-  assert.deepEqual(h.action(0,'score_practice_round',payload).players,first.players)
-  assert.equal(h.action(0,'score_practice_round',{...payload,players:[payload.players[0],
+  assert.equal(first.players[1].totalScore,80)
+  assert.deepEqual(h.action(1,"score_practice_round",{...payload,players:[]}).players,first.players)
+  const wrongPrevious = { ...payload, roundNumber:2, players:[payload.players[0],{...payload.players[1],previousScore:65}] }
+  assert.equal(h.action(1,"score_practice_round",wrongPrevious).ok,false)
+  const following = { ...wrongPrevious, players:[payload.players[0],{...payload.players[1],previousScore:80}] }
+  assert.equal(h.action(1,"score_practice_round",following).players[1].totalScore,160)
+  assert.equal(h.action(0,'score_practice_round',{...payload,sessionId:"practice-"+"2".repeat(48),players:[payload.players[0],
     {...payload.players[1],hand:[...raw94().slice(0,12),valid()[0]]}]}).ok,false)
   const special=scorePracticeRound({...payload,reason:'first_card_declaration'})
   assert.equal(special[1].roundScore,calculateFirstCardPenalty(raw94(),wild))

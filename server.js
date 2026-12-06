@@ -33,6 +33,10 @@ const io = new Server(httpServer, {
   pingInterval: 25000,
 });
 
+// Practice sessions are isolated from private rooms and wallet settlement.
+const practiceScoreSessions = new Map();
+const PRACTICE_SCORE_TTL_MS = 6 * 60 * 60 * 1000;
+const MAX_PRACTICE_SCORE_SESSIONS = 4096;
 const MAX_PLAYERS = 6;
 const RECONNECT_GRACE_MS = 45_000;
 const START_COUNTDOWN_SECONDS = 3;
@@ -2161,8 +2165,49 @@ function scheduleGameStart(code) {
 }
 
 app.get('/', (req, res) => {
-res.json({ ok: true, service: 'Star Rummy multiplayer', version: '1.7.64', walletCredentialsConfigured:walletConfigurationStatus().configured, playBillingConfigured: billingConfigured(), playScoreLimit: 101, rejoinLockScore: 80, maxRejoins: 1, autoDropMissedTurns: autoDropThreshold(), rooms: Object.keys(rooms).length });
+res.json({ ok: true, service: 'Star Rummy multiplayer', version: '1.7.64', practiceScoringRevision:2, walletCredentialsConfigured:walletConfigurationStatus().configured, playBillingConfigured: billingConfigured(), playScoreLimit: 101, rejoinLockScore: 80, maxRejoins: 1, autoDropMissedTurns: autoDropThreshold(), rooms: Object.keys(rooms).length });
 });
+
+function scorePracticeSession(payload, now) {
+  const { sessionId, roundNumber, players } = payload || {};
+  if (typeof sessionId !== "string" || !/^practice-[0-9a-f]{48}$/.test(sessionId)
+    || !Number.isSafeInteger(roundNumber) || roundNumber < 1 || roundNumber > 1024) throw new TypeError("Invalid practice session");
+  let session = practiceScoreSessions.get(sessionId);
+  if (session && now - session.lastSeen > PRACTICE_SCORE_TTL_MS) { practiceScoreSessions.delete(sessionId); session = null; }
+  if (session?.rounds.has(roundNumber)) { session.lastSeen = now; return session.rounds.get(roundNumber); }
+  if (!Array.isArray(players) || roundNumber !== (session?.rounds.size || 0) + 1) throw new TypeError("Invalid practice score order");
+  let rejoinUsed = session?.rejoinUsed || false;
+  if (!session) {
+    if (players.some(p => p?.previousScore !== 0)) throw new TypeError("New practice totals must start at zero");
+  } else {
+    const previous = session.rounds.get(roundNumber - 1).players;
+    if (players.length !== previous.length) throw new TypeError("Practice seats changed");
+    const active = previous.filter(p => !p.eliminated);
+    const high = active.length ? Math.max(...active.map(p=>p.totalScore)) : 101;
+    for (const p of players) {
+      const before = previous.find(row => row.playerId === p?.playerId);
+      if (!before) throw new TypeError("Unknown practice seat");
+      if (before.totalScore !== p.previousScore) {
+        if (p.playerId !== "you" || rejoinUsed || !before.eliminated || high >= REJOIN_LOCK_SCORE
+          || p.previousScore !== high + 1) throw new TypeError("Practice total does not match last round");
+        rejoinUsed = true;
+      }
+    }
+  }
+  const result = {ok:true, roundNumber, players:scorePracticeRound(payload)};
+  if (!session) {
+    for (const [key,value] of practiceScoreSessions) {
+      if (now - value.lastSeen > PRACTICE_SCORE_TTL_MS) practiceScoreSessions.delete(key);
+    }
+    if (practiceScoreSessions.size >= MAX_PRACTICE_SCORE_SESSIONS) throw new TypeError("Practice score service full");
+    session = { rounds:new Map(), lastSeen:now, rejoinUsed:false };
+    practiceScoreSessions.set(sessionId, session);
+  }
+  session.lastSeen = now;
+  session.rejoinUsed = rejoinUsed;
+  session.rounds.set(roundNumber, result);
+  return result;
+}
 
 io.on('connection', (socket) => {
   console.log(`[connect] socket.id=${socket.id}`);
@@ -2171,7 +2216,7 @@ io.on('connection', (socket) => {
     const now = Date.now();
     if (!socket.practiceScoreAt || now - socket.practiceScoreAt > 10000) { socket.practiceScoreAt = now; socket.practiceScoreCount = 0; }
     if (++socket.practiceScoreCount > 5) { ack?.({ok:false,message:'Please wait a few seconds and retry scoring.'}); return; }
-    try { ack?.({ok:true, roundNumber:payload.roundNumber, players:scorePracticeRound(payload)}); }
+    try { ack?.(scorePracticeSession(payload, now)); }
     catch { ack?.({ok:false,message:'The server could not validate this practice round.'}); }
   });
   socket.on('play_billing_status', (_payload, ack) => ack?.({ok:true,enabled:billingConfigured()}));
