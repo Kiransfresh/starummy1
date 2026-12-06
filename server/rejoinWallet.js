@@ -4,7 +4,6 @@ import { getAuth } from 'firebase-admin/auth'
 import { FieldValue, getFirestore } from 'firebase-admin/firestore'
 import { distributableTokens } from './splitRules.js'
 import { resolveWalletCredential } from './firebaseCredentials.js'
-import { assertRoomSubscription } from './roomSubscription.js'
 
 // Token-only wallet. No cash, withdrawals or redeemable prizes are supported.
 export function firebaseApp() {
@@ -27,9 +26,12 @@ export async function verifyWalletIdentity(idToken) {
   return decoded.uid
 }
 
-export async function requireRoomSubscription(uid) {
+export async function requireRoomBalance(uid, fee) {
   const profile = await getFirestore(firebaseApp()).collection('users').doc(uid).get()
-  assertRoomSubscription(profile.exists ? profile.data() : null)
+  const balance = profile.exists ? effectiveCoins(profile.data(), Date.now()) : 0
+  if (!Number.isSafeInteger(balance) || balance < fee) {
+    throw Object.assign(new Error('Not enough coins. This room requires '+fee.toLocaleString('en-IN')+' coins.'), {code:'ROOM_INSUFFICIENT_COINS'})
+  }
 }
 
 export function rejoinTransactionId(matchId, playerId) {

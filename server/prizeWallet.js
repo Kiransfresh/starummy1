@@ -3,7 +3,6 @@ import { FieldValue, getFirestore } from 'firebase-admin/firestore'
 import { firebaseApp, effectiveCoins } from './rejoinWallet.js'
 import { distributableTokens, normalizeSplitRules } from './splitRules.js'
 import { assertEntryFeeEnabled } from './entryFeePolicy.js'
-import { assertRoomSubscription } from './roomSubscription.js'
 
 const receiptId = (matchId, kind) => `${kind}_${createHash('sha256').update(matchId).digest('hex')}`
 export const walletDb = () => getFirestore(firebaseApp())
@@ -32,10 +31,9 @@ export async function fundPool(db, {matchId, members, fee, rules, assertEligible
     assertEligible()
     const balances = users.map(s => {
       if (!s.exists) throw new Error('A player wallet is missing.')
-      assertRoomSubscription(s.data(), now())
       return effectiveCoins(s.data(),now())
     })
-    if (balances.some(b=>b<fee)) throw new Error('Every player needs enough tokens for the entry fee. No wallets were charged.')
+    if (balances.some(b=>!Number.isSafeInteger(b)||b<fee)) throw new Error('Every player needs enough tokens for the entry fee. No wallets were charged.')
     const data = { matchId, members, entryFee:fee, gross, feeBps:rules.feeBps, distributable:distributableTokens(gross,rules.feeBps), state:'funded', rejoinCount:0 }
     members.forEach((p,i) => {
       const userRef=db.collection('users').doc(p.uid)

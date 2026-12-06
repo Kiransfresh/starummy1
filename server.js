@@ -339,19 +339,34 @@ function withWalletIdentity(socket, handler) {
   };
 }
 
-function withRoomSubscription(socket, handler) {
+function withRoomBalance(socket, mode, handler) {
   return withWalletIdentity(socket, async (payload, ack) => {
+    const uid = socket.walletUid;
+    if (!uid) { ack?.({ok:false,code:'ROOM_AUTH_REQUIRED',message:'Sign in to create or join a room.'}); return; }
+    const code = normaliseCode(payload.code);
+    const playerId = String(payload.playerId || '').trim();
+    const room = rooms[code];
+    const existing = room?.players.find(p => p.playerId === playerId);
+    if (!isValidRoomCode(code) || !playerId || (mode === 'join' && !room) || (mode === 'create' && room && room.hostPlayerId !== playerId)) return handler(payload, ack);
+    const fee = room ? (room.entryFee || 0) : Math.max(0, Math.floor(Number(payload.entryFee) || 0));
+    if (!Number.isSafeInteger(fee)) return handler(payload, ack);
+    // Reconnects use their existing seat: the entry fee may already be escrowed.
+    if (existing || fee === 0) return handler(payload, ack);
     try {
-      if (!socket.walletUid) throw Object.assign(new Error('Sign in and activate a subscription before entering a room.'), {code:'SUBSCRIPTION_REQUIRED'});
       const wallet = await loadRejoinWallet();
-      await wallet.requireRoomSubscription(socket.walletUid);
-      return handler(payload, ack);
+      await wallet.requireRoomBalance(uid, fee);
     } catch (error) {
-      ack?.({ok:false,code:error.code === 'SUBSCRIPTION_REQUIRED' ? error.code : 'SUBSCRIPTION_CHECK_FAILED',message:error.code === 'SUBSCRIPTION_REQUIRED' ? error.message : 'Unable to verify your subscription. Please retry.'});
+      const insufficient = error.code === 'ROOM_INSUFFICIENT_COINS';
+      ack?.({ok:false,code:insufficient ? error.code : 'ROOM_BALANCE_CHECK_FAILED', message:insufficient ? error.message : 'Unable to verify your coin balance. Please retry.'});
+      return;
     }
+    if (socket.connected === false || socket.walletUid !== uid || rooms[code] !== room || (room && (room.entryFee || 0) !== fee)) {
+      ack?.({ok:false,code:'ROOM_CHANGED',message:'The room or sign-in changed. Please retry.'});
+      return;
+    }
+    return handler(payload, ack);
   });
 }
-
 function confirmRejoinState(code, game, actor, score, receipt = null) {
   game.rejoinCountByPlayerId ||= {};
   game.rejoinedWaitingPlayerIds ||= new Set();
@@ -2128,7 +2143,7 @@ function scheduleGameStart(code) {
 }
 
 app.get('/', (req, res) => {
-res.json({ ok: true, service: 'Star Rummy multiplayer', version: '1.7.62', walletCredentialsConfigured:walletConfigurationStatus().configured, playBillingConfigured: billingConfigured(), playScoreLimit: 101, rejoinLockScore: 80, maxRejoins: 1, autoDropMissedTurns: autoDropThreshold(), rooms: Object.keys(rooms).length });
+res.json({ ok: true, service: 'Star Rummy multiplayer', version: '1.7.63', walletCredentialsConfigured:walletConfigurationStatus().configured, playBillingConfigured: billingConfigured(), playScoreLimit: 101, rejoinLockScore: 80, maxRejoins: 1, autoDropMissedTurns: autoDropThreshold(), rooms: Object.keys(rooms).length });
 });
 
 io.on('connection', (socket) => {
@@ -2152,7 +2167,7 @@ io.on('connection', (socket) => {
     } finally { socket.playPurchaseBusy = false; }
   });
 
-  socket.on('register_room', withRoomSubscription(socket, (payload = {}, ack) => {
+  socket.on('register_room', withRoomBalance(socket, 'create', (payload = {}, ack) => {
     const code = normaliseCode(payload.code);
     const playerId = String(payload.playerId || '').trim();
     const playerName = String(payload.playerName || 'Host').trim().slice(0, 40) || 'Host';
@@ -2186,7 +2201,6 @@ io.on('connection', (socket) => {
       if (Object.hasOwn(payload, 'avatar')) hostPlayer.avatar = roomAvatar(payload.avatar);
       bindPlayerSocket(code, hostPlayer, socket);
       existing.host = socket.id;
-      if (entryFee > 0) existing.entryFee = entryFee;
       if (!games[code] && !existing.gameStartScheduled) { existing.tableSize = tableSize; existing.minPlayers = minPlayers; }
       socket.emit('room_registered', { code, resumed: true });
       emitRoomUpdate(code);
@@ -2220,7 +2234,7 @@ io.on('connection', (socket) => {
     ack?.({ ok: true, ...response });
   });
 
-  socket.on('join_room', withRoomSubscription(socket, (payload = {}, ack) => {
+  socket.on('join_room', withRoomBalance(socket, 'join', (payload = {}, ack) => {
     const code = normaliseCode(payload.code);
     const playerId = String(payload.playerId || '').trim();
     const playerName = String(payload.playerName || 'Player').trim().slice(0, 40) || 'Player';
