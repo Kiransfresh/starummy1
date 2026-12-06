@@ -8,7 +8,7 @@ import { publicPagesRouter } from './server/publicPages.js';
 import { billingConfigured, verifyAndCreditPlayPurchase } from './server/playBilling.js';
 import { roomFundingFailure, walletConfigurationStatus } from './server/firebaseCredentials.js';
 import { roomIdentityFailure } from './server/roomIdentityFailure.js';
-import { isPrintedJoker as ruleIsPrintedJoker, isJokerCard as ruleIsJokerCard, validate101Declaration, selectWildJokerIndex, dealOrderAfterDealer, scoreUndeclaredHand, refillTablePiles, takeClosedPileCard, rankedDropTurnId } from './src/game/rummyRules.js';
+import { isPrintedJoker as ruleIsPrintedJoker, isJokerCard as ruleIsJokerCard, validate101Declaration, selectWildJokerIndex, scoreUndeclaredHand, refillTablePiles, takeClosedPileCard, rankedDropTurnId } from './src/game/rummyRules.js';
 
 
 function canTakeInitialOpenJoker(game, playerId) {
@@ -236,23 +236,14 @@ function nextPlayableIndex(game, fromIndex) {
   return -1;
 }
 
-function openingTurnIndex(game, rotate) {
-  if (rotate && Number.isInteger(game.openingTurnSeat)) {
-    const playable = game.players.flatMap((player, index) =>
-      isRoundActive(game, player) && player.connected !== false
-        ? [{ index, seat: player.seatIndex ?? index }]
-        : []);
-    const nextSeat = playable.reduce((next, player) => {
-      const distance = player.seat > game.openingTurnSeat
-        ? player.seat - game.openingTurnSeat
-        : player.seat - game.openingTurnSeat + MAX_PLAYERS;
-      return !next || distance < next.distance ? { index: player.index, distance } : next;
-    }, null);
-    if (nextSeat) return nextSeat.index;
-  }
-  const dealerIndex = Number.isInteger(game.dealerIndex) ? game.dealerIndex : -1;
-  const firstTurn = nextPlayableIndex(game, dealerIndex);
-  return firstTurn >= 0 ? firstTurn : Math.max(0, dealerIndex);
+function selectRoundOpener(game, previousOpenerId) {
+  const order = dealerRotationOrder(game);
+  const participants = new Set(game.roundParticipantPlayerIds);
+  const connected = new Set(game.players.filter(player => player.connected !== false).map(player => player.playerId));
+  const start = order.indexOf(previousOpenerId) + 1;
+  const ranked = [...order.slice(start), ...order.slice(0, start)];
+  const eligible = ranked.filter(playerId => participants.has(playerId));
+  return eligible.find(playerId => connected.has(playerId)) || eligible[0] || null;
 }
 
 function nextAfterDrop(game, fromIndex) {
@@ -669,6 +660,9 @@ function dealRound(game, incrementRound = true) {
     game.winnerPlayerId = game.roundParticipantPlayerIds[0] || game.roundWinnerPlayerId || null;
     return;
   }
+  // Original toss ranks, not the dealer, crown, seat array position or last move,
+  // determine both the first draw and the server-supplied deal animation.
+  game.firstTurnPlayerId = selectRoundOpener(game, previousRoundNumber ? game.firstTurnPlayerId : null);
   const deck = shuffle(buildTwoDecks());
   const handsByPlayerId = Object.fromEntries(game.players.map((player) => [player.playerId, []]));
   const activePlayers = initialDealOrder(game);
@@ -723,14 +717,11 @@ function dealRound(game, incrementRound = true) {
   game.splitConfirmedPlayerIds = new Set();
   game.lastRoundDetails = null;
 
-  // Keep the first hand's toss/dealer rule, then rotate from the previous
-  // opener's fixed seat, independent of dealer, crown and final turn.
-  game.turnIndex = openingTurnIndex(game, previousRoundNumber > 0);
-  game.openingTurnSeat = game.players[game.turnIndex]?.seatIndex ?? game.turnIndex;
-  game.firstTurnPlayerId = game.players[game.turnIndex]?.playerId || null;
+  game.turnIndex = game.players.findIndex(player => player.playerId === game.firstTurnPlayerId);
+  game.lastAction = null;
   game.lockedJokerIds = new Set(); // Card IDs are reused across hands.
   game.initialOpenJokerAvailable = true;
-  game.initialOpenJokerPlayerId = game.players[game.turnIndex]?.playerId || null;
+  game.initialOpenJokerPlayerId = game.firstTurnPlayerId;
   game.initialOpenCardId = firstDiscard?.id ?? null;
 }
 
@@ -893,6 +884,7 @@ function buildSnapshot(game, forPlayerId) {
     turnIndex: game.turnIndex,
     currentTurn: current?.id ?? null,
     currentTurnPlayerId: current?.playerId ?? null,
+    firstTurnPlayerId: game.firstTurnPlayerId || null,
     state: game.state,
     roundNumber: game.roundNumber || 1,
     roundDeal: game.roundDeal && Date.now() < game.roundDeal.playAt ? game.roundDeal : null,
@@ -985,7 +977,7 @@ function startNextRoomDeal(code, game) {
   const dealCardsDurationMs = (dealOrderPlayerIds.length * 13 - 1) * cardGapMs + cardFlightMs + 120;
   const endsAt = startedAt + dealStartDelayMs + dealCardsDurationMs;
   const playAt = endsAt + 3000;
-  const roundDeal = { startedAt, endsAt, playAt, cardGapMs, cardFlightMs, dealStartDelayMs, dealCardsDurationMs, dealOrderPlayerIds };
+  const roundDeal = { startedAt, endsAt, playAt, cardGapMs, cardFlightMs, dealStartDelayMs, dealCardsDurationMs, dealOrderPlayerIds, firstTurnPlayerId: game.firstTurnPlayerId };
   game.roundDeal = roundDeal;
   game.roundDealTimer = setTimeout(() => {
     if (games[code] !== game || game.roundDeal !== roundDeal) return;
@@ -1820,9 +1812,9 @@ function makeInitialGame(currentRoom, players) {
 function initialDealOrder(game) {
   const active = game.players.filter(player => game.roundParticipantPlayerIds?.includes(player.playerId));
   const playersById = new Map(active.map(player => [player.playerId, player]));
-  const dealerPlayerId = game.players[game.dealerIndex]?.playerId;
-  return dealOrderAfterDealer(active.map(player => player.playerId), dealerPlayerId)
-    .map(playerId => playersById.get(playerId));
+  const ranked = dealerRotationOrder(game).filter(playerId => playersById.has(playerId));
+  const start = Math.max(0, ranked.indexOf(game.firstTurnPlayerId));
+  return [...ranked.slice(start), ...ranked.slice(0, start)].map(playerId => playersById.get(playerId));
 }
 
 function buildInitialDealPayload(code, game, playerId, common = {}) {
@@ -1841,6 +1833,7 @@ function buildInitialDealPayload(code, game, playerId, common = {}) {
     eligiblePlayerIds: [...(game.eligiblePlayerIds || [])],
     roundParticipantPlayerIds: [...(game.roundParticipantPlayerIds || [])],
     dealOrderPlayerIds: order.map((player) => player.playerId),
+    firstTurnPlayerId: game.firstTurnPlayerId,
     cardsPerPlayer: 13,
     cardFlightMs: INITIAL_DEAL_FLIGHT_MS,
     cardGapMs: order.length >= 5 ? 82 : INITIAL_DEAL_GAP_MS,
@@ -2135,7 +2128,7 @@ function scheduleGameStart(code) {
 }
 
 app.get('/', (req, res) => {
-res.json({ ok: true, service: 'Star Rummy multiplayer', version: '1.7.61', walletCredentialsConfigured:walletConfigurationStatus().configured, playBillingConfigured: billingConfigured(), playScoreLimit: 101, rejoinLockScore: 80, maxRejoins: 1, autoDropMissedTurns: autoDropThreshold(), rooms: Object.keys(rooms).length });
+res.json({ ok: true, service: 'Star Rummy multiplayer', version: '1.7.62', walletCredentialsConfigured:walletConfigurationStatus().configured, playBillingConfigured: billingConfigured(), playScoreLimit: 101, rejoinLockScore: 80, maxRejoins: 1, autoDropMissedTurns: autoDropThreshold(), rooms: Object.keys(rooms).length });
 });
 
 io.on('connection', (socket) => {
