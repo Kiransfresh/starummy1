@@ -404,20 +404,7 @@ export function calculate101Penalty(hand, wildJoker = null) {
   // Before the second sequence exists, only a pure sequence is protected.
   // Once two sequences (one pure) exist, every disjoint valid meld protects
   // its cards. This mirrors the standard 13-card/101-pool life rules.
-  const pureMemo = new Map()
-  function bestPureCoverage(mask) {
-    if (mask === 0) return 0
-    if (pureMemo.has(mask)) return pureMemo.get(mask)
-    let first = 0
-    while ((mask & (1 << first)) === 0) first += 1
-    let best = bestPureCoverage(mask ^ (1 << first))
-    for (const meld of byCard[first]) {
-      if (!meld.pure || (meld.mask & mask) !== meld.mask) continue
-      best = Math.max(best, meld.coveredPoints + bestPureCoverage(mask ^ meld.mask))
-    }
-    pureMemo.set(mask, best)
-    return best
-  }
+  const bestSinglePure = melds.reduce((best, meld) => meld.pure ? Math.max(best, meld.coveredPoints) : best, 0)
 
   const fullMemo = new Map()
   function bestFullCoverage(mask, sequenceCount, hasPureSequence) {
@@ -441,9 +428,8 @@ export function calculate101Penalty(hand, wildJoker = null) {
     return best
   }
 
-  const pureCoverage = bestPureCoverage(fullMask)
   const fullCoverage = bestFullCoverage(fullMask, 0, false)
-  const protectedPoints = Math.max(pureCoverage, Number.isFinite(fullCoverage) ? fullCoverage : 0)
+  const protectedPoints = Number.isFinite(fullCoverage) ? fullCoverage : bestSinglePure
   return Math.min(80, Math.max(0, totalPoints - protectedPoints))
 }
 
@@ -521,4 +507,55 @@ export function rankedDropTurnId(originalRankedIds, eligibleIds) {
 export function dealOrderAfterDealer(seatIds, dealerId) {
   const firstSeat = seatIds.indexOf(dealerId) + 1
   return [...seatIds.slice(firstSeat), ...seatIds.slice(0, firstSeat)]
+}
+
+// Round points are capped before addition; a pool total is never capped.
+export function finalize101Score(previousScore, result, {hand, wildJoker, firstCardDeclaration} = {}) {
+  const fixed = { win: 0, valid_show: 0, wrong_show: 80, declaration_timeout: 80, first_drop: 20, middle_drop: 40 }
+  if (result !== 'normal_loss' && !Object.hasOwn(fixed, result)) throw new TypeError('Unknown round result.')
+  const roundScore = result === 'normal_loss' ? scoreUndeclaredHand(hand, wildJoker, firstCardDeclaration) : fixed[result]
+  const totalScore = previousScore + roundScore
+  return { result, previousScore, roundScore, totalScore, eliminated: totalScore >= POOL_101.eliminationScore }
+}
+
+// Practice hands are client-owned (no room or wallet state). Validate the cards
+// and result inputs, never accept client-supplied round points.
+export function scorePracticeRound(input) {
+  const { roundNumber, players, winnerPlayerId, wildJoker, reason } = input || {}
+  const declaration = reason === 'valid_declaration' || reason === 'first_card_declaration'
+  const survivor = ['last_player_after_drop', 'wrong_declaration'].includes(reason)
+  if (!Number.isSafeInteger(roundNumber) || roundNumber < 1 || !Array.isArray(players) || players.length < 2 || players.length > 6
+    || (!declaration && !survivor)) throw new TypeError('Invalid practice scorecard.')
+  const legalCard = card => card && typeof card.id === "string" && card.id.length <= 48 && card.id.length > 0
+    && (isPrintedJoker(card) || hasValidNaturalCardShape(card))
+  const ids = new Set(), copies = new Map()
+  function checkCard(card) {
+    if (!legalCard(card) || ids.has(card.id)) throw new TypeError('Invalid or duplicate practice card.')
+    ids.add(card.id)
+    const key = isPrintedJoker(card) ? 'printed' : normalizedRank(card.rank) + ':' + normalizedSuit(card.suit)
+    const count = (copies.get(key) || 0) + 1
+    if (count > (key === 'printed' ? 4 : 2)) throw new TypeError('Invalid practice deck copies.')
+    copies.set(key, count)
+  }
+  if (wildJoker != null) checkCard(wildJoker)
+  const playerIds = new Set()
+  for (const p of players) {
+    if (!p || typeof p.playerId !== "string" || !p.playerId || p.playerId.length > 48 || playerIds.has(p.playerId)
+      || !Number.isFinite(p.previousScore) || p.previousScore < 0 || p.previousScore > 181 || !Number.isInteger(2 * p.previousScore)
+      || !Array.isArray(p.hand) || p.hand.length > 14 || !['none','first_drop','middle_drop','show','timed_out'].includes(p.action)) throw new TypeError('Invalid practice seat.')
+    playerIds.add(p.playerId)
+    p.hand.forEach(checkCard)
+    if (p.previousScore < 101 && p.hand.length !== 13 && !(p.hand.length === 14 && p.action === 'middle_drop')) throw new TypeError('Invalid practice hand size.')
+  }
+  function inactive(p) { return p.previousScore >= 101 || p.action.endsWith('_drop') || p.action === 'timed_out' }
+  const winner = players.find(p => p.playerId === winnerPlayerId)
+  if (!winner || inactive(winner) || (declaration && !validate101Declaration(winner.hand, wildJoker).valid)
+    || (survivor && players.some(p => p !== winner && !inactive(p) && !(p.action === 'show' && !validate101Declaration(p.hand, wildJoker).valid)))) throw new TypeError('Invalid practice winner.')
+  return players.map(p => {
+    const previousScore = p.previousScore
+    if (previousScore >= 101) return { playerId:p.playerId, result:'did_not_play', previousScore, roundScore:null, totalScore:previousScore, eliminated:true }
+    const result = p === winner ? 'win' : p.action.endsWith('_drop') ? p.action : p.action === 'timed_out' ? 'declaration_timeout'
+      : p.action === 'show' ? (validate101Declaration(p.hand, wildJoker).valid ? 'valid_show' : 'wrong_show') : 'normal_loss'
+    return { playerId:p.playerId, ...finalize101Score(previousScore, result, { hand:p.hand, wildJoker, firstCardDeclaration: reason === 'first_card_declaration' }) }
+  })
 }

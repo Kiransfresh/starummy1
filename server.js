@@ -8,7 +8,7 @@ import { publicPagesRouter } from './server/publicPages.js';
 import { billingConfigured, verifyAndCreditPlayPurchase } from './server/playBilling.js';
 import { roomFundingFailure, walletConfigurationStatus } from './server/firebaseCredentials.js';
 import { roomIdentityFailure } from './server/roomIdentityFailure.js';
-import { isPrintedJoker as ruleIsPrintedJoker, isJokerCard as ruleIsJokerCard, validate101Declaration, selectWildJokerIndex, scoreUndeclaredHand, refillTablePiles, takeClosedPileCard, rankedDropTurnId } from './src/game/rummyRules.js';
+import { isPrintedJoker as ruleIsPrintedJoker, isJokerCard as ruleIsJokerCard, validate101Declaration, selectWildJokerIndex, finalize101Score, scorePracticeRound, refillTablePiles, takeClosedPileCard, rankedDropTurnId } from './src/game/rummyRules.js';
 
 
 function canTakeInitialOpenJoker(game, playerId) {
@@ -502,43 +502,44 @@ function buildSplitOffer(game) {
 }
 
 function roundHistoryEntry(game, details = {}) {
-  const winnerPlayerId = details.roundWinnerPlayerId || game.roundWinnerPlayerId || null;
+  const winnerPlayerId = game.roundWinnerPlayerId || null;
   return {
-    roundNumber: game.roundNumber || 1,
-    winnerPlayerId,
-    reason: details.reason || 'round_over',
-    message: details.message || 'Round completed.',
-    finalizedAt: Date.now(),
-    players: game.players.map((player) => {
-      const roundScore = game.roundPointsByPlayerId[player.playerId] || 0;
-      const totalScore = game.scoresByPlayerId[player.playerId] || 0;
-      return {
-        playerId: player.playerId,
-        seatIndex: player.seatIndex ?? game.players.indexOf(player),
-        name: player.name,
-        roundScore,
-        previousScore: Math.max(0, totalScore - roundScore),
-        totalScore,
-        status: player.playerId === winnerPlayerId
-          ? 'ROUND WINNER'
-          : isEliminated(game, player.playerId)
-            ? 'ELIMINATED'
-            : game.droppedPlayerIds.has(player.playerId)
-              ? 'DROPPED'
-              : 'ACTIVE',
-      };
+    roundNumber: game.roundNumber || 1, winnerPlayerId,
+    reason: details.reason || 'round_over', message: details.message || 'Round completed.', finalizedAt: Date.now(),
+    players: Object.values(game.roundScoreSeats || {}).map(player => {
+      const row = game.roundResultsByPlayerId?.[player.playerId];
+      const totalScore = row?.totalScore ?? player.previousScore;
+      return { ...player, ...row, totalScore, roundScore: row?.roundScore ?? null,
+        result: row?.result || 'did_not_play',
+        status: totalScore >= 101 ? 'ELIMINATED' : row?.result === 'win' ? 'ROUND WINNER'
+          : player.left ? 'LEFT' : row && isFixedExit(row.result) ? 'DROPPED' : 'ACTIVE' };
     }),
     split: game.splitFinalized ? game.splitResult || null : null,
   };
 }
 
-function addPoints(game, playerId, points) {
+function isFixedExit(result) {
+  return ['first_drop', 'middle_drop', 'wrong_show', 'declaration_timeout'].includes(result);
+}
+
+function recordRoundScore(game, playerId, result) {
+  game.roundResultsByPlayerId ||= Object.create(null);
+  if (game.roundResultsByPlayerId[playerId] || game.scoredPlayerIds?.has(playerId)) return false;
+  if (result === "normal_loss" && game.handsByPlayerId[playerId]?.length !== 13) throw new Error("Missing authoritative scoring hand");
+  const row = finalize101Score(Number(game.scoresByPlayerId[playerId] || 0), result, {
+    hand: game.handsByPlayerId[playerId], wildJoker: game.wildJoker, firstCardDeclaration: game.firstCardDeclaration,
+  });
+  return addPoints(game, playerId, row.roundScore, row);
+}
+
+function addPoints(game, playerId, points, row) {
   game.scoredPlayerIds ||= new Set();
   if (game.scoredPlayerIds.has(playerId)) return false;
   const safePoints = Math.max(0, Math.min(80, Number(points) || 0));
   game.scoresByPlayerId[playerId] = (Number(game.scoresByPlayerId[playerId]) || 0) + safePoints;
-  game.roundPointsByPlayerId[playerId] = (Number(game.roundPointsByPlayerId[playerId]) || 0) + safePoints;
+  game.roundPointsByPlayerId[playerId] = safePoints;
   game.scoredPlayerIds.add(playerId);
+  if (row) game.roundResultsByPlayerId[playerId] = row;
   return true;
 }
 
@@ -566,7 +567,7 @@ function dropOfferFor(game, playerId) {
 
 function applyRoundDrop(code, game, actor, reason = 'voluntary') {
   const offer = dropOfferFor(game, actor.playerId);
-  if (!offer.allowed || !addPoints(game, actor.playerId, offer.penalty)) {
+  if (!offer.allowed || !recordRoundScore(game, actor.playerId, offer.penalty === 40 ? 'middle_drop' : 'first_drop')) {
     return { ok: false, message: 'This drop is no longer available.' };
   }
   game.droppedPlayerIds.add(actor.playerId);
@@ -709,6 +710,11 @@ function dealRound(game, incrementRound = true) {
   game.droppedPlayerIds = new Set();
   game.drawnPlayerIds = new Set();
   game.scoredPlayerIds = new Set();
+  game.roundResultsByPlayerId = Object.create(null);
+  game.roundScoreSeats = Object.fromEntries(game.players.map((player, index) => [player.playerId, {
+    playerId: player.playerId, name: player.name, seatIndex: player.seatIndex ?? index,
+    previousScore: Number(game.scoresByPlayerId[player.playerId] || 0),
+  }]));
   game.rejoinedWaitingPlayerIds = new Set();
   game.rejoinDeclinedPlayerIds = new Set();
   if (!game.lastRoundPointsByPlayerId) {
@@ -724,7 +730,6 @@ function dealRound(game, incrementRound = true) {
   game.firstCardDeclaration = false;
   game.scoreWindowStage = null;
   game.scoreWindowEndsAt = null;
-  game.pendingScoreSubmissions = {};
   game.submittedScorePlayerIds = new Set();
   game.declaredPlayerIds = new Set();
   game.rejoinCandidatePlayerIds = [];
@@ -845,6 +850,19 @@ function findGamePlayer(game, playerId, socketId) {
   );
 }
 
+function scoreAction(game, actor, payload, kind, perform) {
+  if (!game || !actor) return {ok:false,message:'No active round was found.'};
+  const roundNumber = payload.roundNumber == null ? game.roundNumber : Number(payload.roundNumber);
+  const key = JSON.stringify([roundNumber, actor.playerId, kind]);
+  game.scoreActionReceipts ||= new Map();
+  const previous = payload.roundNumber == null ? null : game.scoreActionReceipts.get(key);
+  if (previous) return previous;
+  if (roundNumber !== game.roundNumber) return {ok:false,message:'That request belongs to an earlier round.'};
+  const response = { ...perform(), roundNumber };
+  if (response.ok && payload.roundNumber != null) game.scoreActionReceipts.set(key, response);
+  return response;
+}
+
 function scoreWindowRequiredPlayerIds(game) {
   if (!game || game.state !== 'score_window') return [];
   if (game.scoreWindowStage === 'declare') {
@@ -853,6 +871,7 @@ function scoreWindowRequiredPlayerIds(game) {
   return game.players
     .filter((player) => player.playerId !== game.roundWinnerPlayerId)
     .filter((player) => !player.hasLeft && !player.permanentlyDisconnected)
+    .filter((player) => !Array.isArray(game.roundParticipantPlayerIds) || game.roundParticipantPlayerIds.includes(player.playerId))
     .filter((player) => !game.declaredPlayerIds?.has(player.playerId))
     .filter((player) => !game.droppedPlayerIds.has(player.playerId))
     .filter((player) => !isEliminated(game, player.playerId))
@@ -1083,6 +1102,11 @@ function finishRound(code, details = {}) {
   }
   game.scoreWindowEndsAt = null;
   game.roundWinnerPlayerId = details.roundWinnerPlayerId || game.roundWinnerPlayerId || null;
+  if (game.roundWinnerPlayerId) recordRoundScore(game, game.roundWinnerPlayerId, 'win');
+  for (const playerId of game.roundParticipantPlayerIds || game.players.map(player => player.playerId)) {
+    if (game.scoredPlayerIds?.has(playerId)) continue;
+    if (game.handsByPlayerId[playerId]?.length === 13) recordRoundScore(game, playerId, 'normal_loss');
+  }
 
   // Preserve the completed round points and append immutable history before
   // the next deal resets roundPointsByPlayerId.
@@ -1159,10 +1183,9 @@ function resumeAfterWrongShow(code, playerId, reason) {
   game.declarationSubmitted = false;
   game.roundWinnerPlayerId = null;
   game.pendingRoundDetails = null;
-  game.pendingScoreSubmissions = {};
   game.submittedScorePlayerIds = new Set();
   game.state = 'playing';
-  addPoints(game, playerId, 80);
+  recordRoundScore(game, playerId, reason === 'declaration_timeout' ? 'declaration_timeout' : 'wrong_show');
   game.droppedPlayerIds.add(playerId);
   io.to(code).emit('player_dropped', { code, roundNumber: game.roundNumber, playerId, penalty: 80, reason });
   const remaining = activeRoundPlayers(game);
@@ -1201,16 +1224,6 @@ function finalizeScoreWindow(code) {
   }
 
   const winnerId = game.roundWinnerPlayerId;
-  for (const player of game.players) {
-    if (player.playerId === winnerId || game.declaredPlayerIds?.has(player.playerId)) continue;
-    if (game.droppedPlayerIds.has(player.playerId)) continue; // drop/wrong-show penalty already recorded
-    if (isEliminated(game, player.playerId)) continue;
-    const submitted = game.pendingScoreSubmissions?.[player.playerId];
-    const score = Number.isFinite(submitted) ? submitted : scoreUndeclaredHand(
-      game.handsByPlayerId[player.playerId], game.wildJoker, game.firstCardDeclaration,
-    );
-    addPoints(game, player.playerId, score);
-  }
 
   const details = game.pendingRoundDetails || {
     reason: 'declaration_window_complete',
@@ -1267,9 +1280,9 @@ function submitFollowingDeclaration(code, actor, cardId) {
   game.submittedScorePlayerIds.add(actor.playerId);
   if (verdict.valid) {
     game.declaredPlayerIds.add(actor.playerId);
-    game.pendingScoreSubmissions[actor.playerId] = 0;
+    recordRoundScore(game, actor.playerId, 'valid_show');
   } else {
-    addPoints(game, actor.playerId, 80);
+    recordRoundScore(game, actor.playerId, 'wrong_show');
     game.droppedPlayerIds.add(actor.playerId);
     io.to(code).emit('player_dropped', { code, roundNumber: game.roundNumber, playerId: actor.playerId, penalty: 80, reason: 'wrong_declaration' });
   }
@@ -1316,8 +1329,7 @@ function beginDeclarationWindow(code, actor, cardId) {
     game.declarationPlayerId = actor.playerId;
     game.declarationSubmitted = true;
     game.roundWinnerPlayerId = actor.playerId;
-    game.pendingScoreSubmissions = {};
-    game.submittedScorePlayerIds = new Set([actor.playerId]);
+      game.submittedScorePlayerIds = new Set([actor.playerId]);
     game.declaredPlayerIds = new Set([actor.playerId]);
     game.declaredPlayerIds.add(actor.playerId);
     game.pendingRoundDetails = {
@@ -1350,7 +1362,6 @@ function beginDeclarationWindow(code, actor, cardId) {
   game.declarationSubmitted = false;
   game.roundWinnerPlayerId = null;
   game.pendingRoundDetails = null;
-  game.pendingScoreSubmissions = {};
   game.submittedScorePlayerIds = new Set();
   game.declaredPlayerIds = new Set();
   game.rejoinCandidatePlayerIds = [];
@@ -1446,7 +1457,7 @@ function submitDeclarationShow(code, actor) {
     };
   } else {
     resumeAfterWrongShow(code, actor.playerId, 'wrong_declaration');
-    return { ok: true, valid: false, wrongShow: true, penalty: 80, reason: verdict.reason };
+    return { ok: true, valid: false, wrongShow: true, penalty: 80, reason: verdict.reason, state:game.state, roundOver:game.state !== 'playing' };
   }
 
   emitDeclarationWindowState(code);
@@ -1651,6 +1662,14 @@ function removePlayerAfterGrace(code, playerId) {
     const removedGameIndex = game.players.findIndex((p) => p.playerId === playerId);
     if (removedGameIndex >= 0) {
       if (playerId === game.initialOpenJokerPlayerId) game.initialOpenJokerAvailable = false;
+      if (game.roundScoreSeats?.[playerId] && game.lastFinalizedRoundNumber !== game.roundNumber) {
+        game.roundScoreSeats[playerId].left = true;
+        if (game.roundParticipantPlayerIds?.includes(playerId) && !game.scoredPlayerIds?.has(playerId)) {
+          // A disconnected seat in the declaration window still gets its hand scored.
+          const result = game.handsByPlayerId[playerId]?.length === 13 ? 'normal_loss' : 'middle_drop';
+          recordRoundScore(game, playerId, result);
+        }
+      }
       game.players.splice(removedGameIndex, 1);
       delete game.handsByPlayerId[playerId];
       delete game.scoresByPlayerId[playerId];
@@ -1812,7 +1831,6 @@ function makeInitialGame(currentRoom, players) {
     scoreWindowEndsAt: null,
     scoreWindowTimer: null,
     scoreWindowInterval: null,
-    pendingScoreSubmissions: {},
     submittedScorePlayerIds: new Set(),
     declaredPlayerIds: new Set(),
     rejoinCandidatePlayerIds: [],
@@ -2143,11 +2161,19 @@ function scheduleGameStart(code) {
 }
 
 app.get('/', (req, res) => {
-res.json({ ok: true, service: 'Star Rummy multiplayer', version: '1.7.63', walletCredentialsConfigured:walletConfigurationStatus().configured, playBillingConfigured: billingConfigured(), playScoreLimit: 101, rejoinLockScore: 80, maxRejoins: 1, autoDropMissedTurns: autoDropThreshold(), rooms: Object.keys(rooms).length });
+res.json({ ok: true, service: 'Star Rummy multiplayer', version: '1.7.64', walletCredentialsConfigured:walletConfigurationStatus().configured, playBillingConfigured: billingConfigured(), playScoreLimit: 101, rejoinLockScore: 80, maxRejoins: 1, autoDropMissedTurns: autoDropThreshold(), rooms: Object.keys(rooms).length });
 });
 
 io.on('connection', (socket) => {
   console.log(`[connect] socket.id=${socket.id}`);
+  socket.on('score_practice_round', (payload, ack) => {
+    // Bounded computation on an isolated practice snapshot; no account or wallet writes.
+    const now = Date.now();
+    if (!socket.practiceScoreAt || now - socket.practiceScoreAt > 10000) { socket.practiceScoreAt = now; socket.practiceScoreCount = 0; }
+    if (++socket.practiceScoreCount > 5) { ack?.({ok:false,message:'Please wait a few seconds and retry scoring.'}); return; }
+    try { ack?.({ok:true, roundNumber:payload.roundNumber, players:scorePracticeRound(payload)}); }
+    catch { ack?.({ok:false,message:'The server could not validate this practice round.'}); }
+  });
   socket.on('play_billing_status', (_payload, ack) => ack?.({ok:true,enabled:billingConfigured()}));
   socket.on('verify_play_purchase', async (payload = {}, ack) => {
     if (!billingConfigured()) { ack?.({ok:false,message:'Google Play purchases are not configured on the server.'}); return; }
@@ -2649,6 +2675,9 @@ io.on('connection', (socket) => {
     const playerId = String(payload.playerId || '').trim();
     const game = games[code];
 
+    const actor = findGamePlayer(game, playerId, socket.id);
+    const priorDrop = actor && payload.roundNumber != null && game.scoreActionReceipts?.get(JSON.stringify([Number(payload.roundNumber), actor.playerId, "drop"]));
+    if (priorDrop) { ack?.(priorDrop); return; }
     if (!game || game.state !== 'playing') {
       const response = { ok: false, message: 'No active round was found.' };
       socket.emit('game_error', response);
@@ -2656,7 +2685,6 @@ io.on('connection', (socket) => {
       return;
     }
 
-    const actor = findGamePlayer(game, playerId, socket.id);
     const currentPlayer = game.players[game.turnIndex];
     if (!actor || !currentPlayer || actor.playerId !== currentPlayer.playerId || !isRoundActive(game, actor)) {
       const response = { ok: false, message: 'You can only drop on your turn.' };
@@ -2669,17 +2697,17 @@ io.on('connection', (socket) => {
     // clients may omit metadata, but can never choose the penalty themselves.
     const turnResponse = validateDropTurnRequest(code, game, payload);
     if (turnResponse) { ack?.(turnResponse); return; }
-    ack?.(applyRoundDrop(code, game, actor));
+    ack?.(scoreAction(game, actor, payload, 'drop', () => applyRoundDrop(code, game, actor)));
   });
 
   const handleBeginDeclaration = (payload = {}, ack) => {
+
     const code = normaliseCode(payload.code);
     const playerId = String(payload.playerId || '').trim();
     const cardId = String(payload.cardId || '').trim();
     const game = games[code];
     const actor = findGamePlayer(game, playerId, socket.id);
-    const response = beginDeclarationWindow(code, actor, cardId);
-    response.roundNumber = game?.roundNumber;
+    const response = scoreAction(game, actor, payload, 'begin', () => beginDeclarationWindow(code, actor, cardId));
     if (!response.ok) socket.emit('game_error', response);
     ack?.(response);
   };
@@ -2694,15 +2722,25 @@ io.on('connection', (socket) => {
     const playerId = String(payload.playerId || '').trim();
     const game = games[code];
     const actor = findGamePlayer(game, playerId, socket.id);
-    const response = submitDeclarationShow(code, actor);
-    response.roundNumber = game?.roundNumber;
+    const response = scoreAction(game, actor, payload, 'confirm', () => submitDeclarationShow(code, actor));
     if (!response.ok) socket.emit('game_error', response);
     ack?.(response);
   });
 
   socket.on('submit_round_score', (payload = {}, ack) => {
-    // Legacy clients cannot bypass Declare-only validation with a score commit.
-    ack?.({ ok: false, message: 'Only Declare is allowed. Submit your existing 13-card declaration.' });
+    const code = normaliseCode(payload.code);
+    const game = games[code];
+    const actor = findGamePlayer(game, String(payload.playerId || "").trim(), socket.id);
+    ack?.(scoreAction(game, actor, payload, 'score', () => {
+      if (!scoreWindowRequiredPlayerIds(game).includes(actor.playerId) || !isRoundActive(game, actor)
+        || game.scoreWindowStage !== 'score' || Date.now() >= game.scoreWindowEndsAt
+        || game.handsByPlayerId[actor.playerId]?.length !== 13) return {ok:false, message:'This hand is not available for scoring.'};
+      if (!recordRoundScore(game, actor.playerId, 'normal_loss')) return {ok:false,message:'This score is already locked.'};
+      game.submittedScorePlayerIds.add(actor.playerId);
+      const roundResult = game.roundResultsByPlayerId[actor.playerId];
+      advanceScoreWindowTurn(code);
+      return {ok:true, submitted:true, roundResult, roundOver:game.state !== 'score_window', state:game.state};
+    }));
   });
 
   socket.on('rejoin_game', (payload = {}, ack) => {
