@@ -526,14 +526,47 @@ function isFixedExit(result) {
   return ['first_drop', 'middle_drop', 'wrong_show', 'declaration_timeout'].includes(result);
 }
 
-function recordRoundScore(game, playerId, result) {
+function computeRoundScore(game, playerId, result) {
+  const hand = game.handsByPlayerId[playerId];
+  if (result === "normal_loss" && (hand?.length !== 13 || hand.some(c => c?.id == null))) {
+    throw new Error("Missing authoritative scoring hand");
+  }
+  return finalize101Score(Number(game.scoresByPlayerId[playerId] || 0), result, {
+    hand, wildJoker:game.wildJoker, firstCardDeclaration:game.firstCardDeclaration, includeBreakdown:true,
+  });
+}
+
+function commitRoundScore(game, playerId, row) {
   game.roundResultsByPlayerId ||= Object.create(null);
   if (game.roundResultsByPlayerId[playerId] || game.scoredPlayerIds?.has(playerId)) return false;
-  if (result === "normal_loss" && game.handsByPlayerId[playerId]?.length !== 13) throw new Error("Missing authoritative scoring hand");
-  const row = finalize101Score(Number(game.scoresByPlayerId[playerId] || 0), result, {
-    hand: game.handsByPlayerId[playerId], wildJoker: game.wildJoker, firstCardDeclaration: game.firstCardDeclaration,
-  });
   return addPoints(game, playerId, row.roundScore, row);
+}
+
+function recordRoundScore(game, playerId, result) {
+  if (game.roundResultsByPlayerId?.[playerId] || game.scoredPlayerIds?.has(playerId)) return false;
+  return commitRoundScore(game, playerId, computeRoundScore(game, playerId, result));
+}
+
+function prepareRoundScores(game, winnerId) {
+  const participants = game.roundParticipantPlayerIds || game.players.map(p => p.playerId);
+  const rows = game.preparedRoundScores;
+  if (rows && rows.winnerId === winnerId) return rows.entries;
+  const entries = [];
+  const ids = new Set();
+  for (const id of participants) {
+    if (game.scoredPlayerIds?.has(id)) continue;
+    const hand = game.handsByPlayerId[id];
+    // Cross-seat validation makes a corrupt deal a retryable server error, not a penalty.
+    if (hand?.length !== 13 && id !== winnerId) throw new Error("Missing authoritative opponent hand");
+    for (const c of hand || []) {
+      const key = String(c?.id ?? "");
+      if (!key || ids.has(key)) throw new Error("Duplicate or missing physical card id");
+      ids.add(key);
+    }
+    entries.push([id, computeRoundScore(game, id, id === winnerId ? 'win' : 'normal_loss')]);
+  }
+  game.preparedRoundScores = {winnerId, entries};
+  return entries;
 }
 
 function addPoints(game, playerId, points, row) {
@@ -715,6 +748,8 @@ function dealRound(game, incrementRound = true) {
   game.drawnPlayerIds = new Set();
   game.scoredPlayerIds = new Set();
   game.roundResultsByPlayerId = Object.create(null);
+  game.preparedRoundScores = null;
+  game.declarationInterrupted = false;
   game.roundScoreSeats = Object.fromEntries(game.players.map((player, index) => [player.playerId, {
     playerId: player.playerId, name: player.name, seatIndex: player.seatIndex ?? index,
     previousScore: Number(game.scoresByPlayerId[player.playerId] || 0),
@@ -1093,8 +1128,30 @@ function buildRoundResult(code, game, forPlayerId, details = {}) {
 function finishRound(code, details = {}) {
   const game = games[code];
   if (!game) return;
-  if (game.lastFinalizedRoundNumber === game.roundNumber) return;
-  game.lastFinalizedRoundNumber = game.roundNumber;
+  if (game.lastFinalizedRoundNumber === game.roundNumber) return true;
+  const winnerId = details.roundWinnerPlayerId || game.roundWinnerPlayerId || null;
+  let entries;
+  try {
+    // No score mutations or finalized marker until all required rows validate.
+    entries = prepareRoundScores(game, winnerId);
+  } catch (error) {
+    if (!game.scoreRecoveryLogged) {
+      console.warn?.('[Scoring] Round not finalized:', code, game.roundNumber, error.message);
+      game.scoreRecoveryLogged = true;
+    }
+    if (!game.scoreWindowTimer) {
+      const round = game.roundNumber;
+      game.scoreWindowTimer = setTimeout(() => {
+        if (games[code] !== game || game.roundNumber !== round) return;
+        game.scoreWindowTimer = null;
+        finishRound(code, details);
+      }, 1500);
+    }
+    return false;
+  }
+  game.scoreRecoveryLogged = false;
+  for (const [id, row] of entries) commitRoundScore(game, id, row);
+  game.roundWinnerPlayerId = winnerId;
 
   if (game.scoreWindowTimer) {
     clearTimeout(game.scoreWindowTimer);
@@ -1105,18 +1162,12 @@ function finishRound(code, details = {}) {
     game.scoreWindowInterval = null;
   }
   game.scoreWindowEndsAt = null;
-  game.roundWinnerPlayerId = details.roundWinnerPlayerId || game.roundWinnerPlayerId || null;
-  if (game.roundWinnerPlayerId) recordRoundScore(game, game.roundWinnerPlayerId, 'win');
-  for (const playerId of game.roundParticipantPlayerIds || game.players.map(player => player.playerId)) {
-    if (game.scoredPlayerIds?.has(playerId)) continue;
-    if (game.handsByPlayerId[playerId]?.length === 13) recordRoundScore(game, playerId, 'normal_loss');
-  }
-
   // Preserve the completed round points and append immutable history before
   // the next deal resets roundPointsByPlayerId.
   game.lastRoundPointsByPlayerId = { ...game.roundPointsByPlayerId };
   game.roundHistory = game.roundHistory || [];
   game.roundHistory.push(roundHistoryEntry(game, details));
+  game.lastFinalizedRoundNumber = game.roundNumber;
 
   const remaining = eligibleRolePlayers(game);
   game.rejoinCandidatePlayerIds = rejoinCandidates(game);
@@ -1172,6 +1223,7 @@ function finishRound(code, details = {}) {
     };
     game.nextRoundTimer = setTimeout(advanceAfterResults, ROUND_RESULT_SECONDS * 1000);
   }
+  return true;
 }
 
 function resumeAfterWrongShow(code, playerId, reason) {
@@ -1189,13 +1241,16 @@ function resumeAfterWrongShow(code, playerId, reason) {
   game.pendingRoundDetails = null;
   game.submittedScorePlayerIds = new Set();
   game.state = 'playing';
-  recordRoundScore(game, playerId, reason === 'declaration_timeout' ? 'declaration_timeout' : 'wrong_show');
-  game.droppedPlayerIds.add(playerId);
-  io.to(code).emit('player_dropped', { code, roundNumber: game.roundNumber, playerId, penalty: 80, reason });
+  game.preparedRoundScores = null;
+  if (reason !== 'declaration_interrupted') {
+    recordRoundScore(game, playerId, reason === 'declaration_timeout' ? 'declaration_timeout' : 'wrong_show');
+    game.droppedPlayerIds.add(playerId);
+    io.to(code).emit('player_dropped', { code, roundNumber:game.roundNumber, playerId, penalty:80, reason });
+  }
   const remaining = activeRoundPlayers(game);
   if (remaining.length <= 1) {
     finishRound(code, { reason, roundWinnerPlayerId: remaining[0]?.playerId || null,
-      message: 'Wrong show: 80 points. No other active player remains.' });
+      message: reason === 'declaration_interrupted' ? 'The declaration was interrupted. No timeout penalty was charged.' : 'Wrong show: 80 points. The remaining player wins the round.' });
     return;
   }
   const nextIndex = nextPlayableIndex(game, game.turnIndex);
@@ -1220,10 +1275,12 @@ function finalizeScoreWindow(code) {
     game.scoreWindowInterval = null;
   }
 
-  // If the player placed a card in FINISH but never pressed DECLARE SHOW,
-  // the 30-second declaration window expires as a wrong show.
+  // Only an uninterrupted, enabled declaration review can incur a timeout.
   if (game.scoreWindowStage === 'declare' && game.declarationPlayerId && !game.declarationSubmitted) {
-    resumeAfterWrongShow(code, game.declarationPlayerId, 'declaration_timeout');
+    const actor = game.players.find(p => p.playerId === game.declarationPlayerId);
+    const canCharge = actor && actor.connected !== false && !actor.hasLeft && !game.declarationInterrupted
+      && process.env.DECLARATION_TIMEOUT_PENALTY !== '0' && game.handsByPlayerId[actor.playerId]?.length === 13;
+    resumeAfterWrongShow(code, game.declarationPlayerId, canCharge ? 'declaration_timeout' : 'declaration_interrupted');
     return;
   }
 
@@ -1236,8 +1293,7 @@ function finalizeScoreWindow(code) {
     validDeclaration: !!winnerId,
     roundWinnerPlayerId: winnerId,
   };
-  game.pendingRoundDetails = null;
-  finishRound(code, { ...details, scoreWindowFinalized: true });
+  if (finishRound(code, { ...details, scoreWindowFinalized: true })) game.pendingRoundDetails = null;
 }
 
 function emitDeclarationWindowState(code) {
@@ -1258,14 +1314,17 @@ function emitDeclarationWindowState(code) {
     declaredPlayerIds: [...(game.declaredPlayerIds || new Set())],
     message: game.scoreWindowStage === 'declare'
       ? 'Finish confirmed. Arrange your 13 cards and press DECLARE SHOW before the 30-second timer reaches 0.'
-      : 'Arrange and declare only. Final scores appear when everyone finishes, or after 30 seconds.',
+      : 'Tap Score Hand to confirm, or wait for automatic scoring after 30 seconds.',
   });
 }
 
 function advanceScoreWindowTurn(code, fromIndex = null) {
   const game = games[code];
   if (!game || game.state !== 'score_window' || game.scoreWindowStage !== 'score') return;
-  // No normal turn exists during the declaration-only window.
+  // Calculate from the authoritative deal as soon as a winner is known.
+  if (game.roundWinnerPlayerId) {
+    try { prepareRoundScores(game, game.roundWinnerPlayerId); } catch { /* Finalization retries without adding points. */ }
+  }
   game.turnIndex = -1;
   if (scoreWindowRequiredPlayerIds(game).every(id => game.submittedScorePlayerIds?.has(id))) {
     finalizeScoreWindow(code);
@@ -1276,34 +1335,25 @@ function advanceScoreWindowTurn(code, fromIndex = null) {
 
 function submitFollowingDeclaration(code, actor, cardId) {
   const game = games[code];
-  const hand = game.handsByPlayerId[actor.playerId] || [];
-  if (hand.length !== 13 || cardId) {
-    return { ok: false, message: 'Declare your existing 13 cards. No picking or discarding is allowed.' };
+  if (cardId) return {ok:false,message:'The round already has a winner. Score your existing hand.'};
+  if (!game?.roundWinnerPlayerId || game.scoreWindowStage !== 'score' ||
+    !game.scoreWindowEndsAt || Date.now() >= game.scoreWindowEndsAt ||
+    !scoreWindowRequiredPlayerIds(game).includes(actor.playerId)) {
+    return {ok:false,message:'This hand will be scored automatically when the round ends.'};
   }
-  const verdict = validateDeclaration(hand, game.wildJoker);
+  let row;
+  try {
+    row = new Map(prepareRoundScores(game, game.roundWinnerPlayerId)).get(actor.playerId);
+  } catch {
+    return {ok:false,message:'The server is still validating the round. No penalty was added.'};
+  }
+  if (!row) return {ok:false,message:'This hand will be scored automatically.'};
   game.submittedScorePlayerIds.add(actor.playerId);
-  if (verdict.valid) {
-    game.declaredPlayerIds.add(actor.playerId);
-    recordRoundScore(game, actor.playerId, 'valid_show');
-  } else {
-    recordRoundScore(game, actor.playerId, 'wrong_show');
-    game.droppedPlayerIds.add(actor.playerId);
-    io.to(code).emit('player_dropped', { code, roundNumber: game.roundNumber, playerId: actor.playerId, penalty: 80, reason: 'wrong_declaration' });
-  }
-  io.to(code).emit('player_declared', { code, roundNumber: game.roundNumber, playerId: actor.playerId,
-    valid: verdict.valid, reason: verdict.reason, winnerPlayerId: game.roundWinnerPlayerId,
-    scoreWindowEndsAt: game.scoreWindowEndsAt });
-  const response = {
-    ok: true, valid: verdict.valid, wrongShow: !verdict.valid, penalty: verdict.valid ? 0 : 80,
-    reason: verdict.reason, scoreWindow: true, stage: 'score', submitted: true,
-    scoreWindowEndsAt: game.scoreWindowEndsAt, winnerPlayerId: game.roundWinnerPlayerId,
-  };
-  // Subsequent shows keep the first winner and the original maximum deadline.
-  // A wrong show penalizes this player only and never cancels that window.
-  advanceScoreWindowTurn(code, game.turnIndex);
-  response.roundOver = game.state !== 'score_window';
-  response.state = game.state;
-  return response;
+  const endsAt = game.scoreWindowEndsAt;
+  advanceScoreWindowTurn(code);
+  return {ok:true, valid:true, wrongShow:false, submitted:true, roundResult:row,
+    scoreWindow:true, stage:'score', scoreWindowEndsAt:endsAt,
+    winnerPlayerId:game.roundWinnerPlayerId, roundOver:game.state !== 'score_window', state:game.state};
 }
 
 function beginDeclarationWindow(code, actor, cardId) {
@@ -1313,7 +1363,7 @@ function beginDeclarationWindow(code, actor, cardId) {
     if (!game.scoreWindowEndsAt || Date.now() >= game.scoreWindowEndsAt) {
       return { ok: false, message: 'The 30-second declaration window has expired.' };
     }
-    if (!isRoundActive(game, actor)) return { ok: false, message: 'Your declaration or penalty is already locked.' };
+    // Older clients label this action Declare; it cannot be a wrong show once a winner exists.
     return submitFollowingDeclaration(code, actor, cardId);
   }
   if (!acceptsTurnMoves(game)) return { ok: false, message: 'The round is not accepting a finish right now.' };
@@ -1338,7 +1388,7 @@ function beginDeclarationWindow(code, actor, cardId) {
     game.declaredPlayerIds.add(actor.playerId);
     game.pendingRoundDetails = {
       reason: 'first_card_declaration',
-      message: `${actor.name} declared with the initial 13 cards. Remaining players have 30 seconds to declare.`,
+      message: `${actor.name} declared with the initial 13 cards. Opponents are scored automatically after 30 seconds.`,
       declarerPlayerId: actor.playerId,
       roundWinnerPlayerId: actor.playerId,
       validDeclaration: true,
@@ -1362,6 +1412,7 @@ function beginDeclarationWindow(code, actor, cardId) {
   game.handsByPlayerId[actor.playerId] = hand;
   game.state = 'score_window';
   game.scoreWindowStage = 'declare';
+  game.declarationInterrupted = false;
   game.declarationPlayerId = actor.playerId;
   game.declarationSubmitted = false;
   game.roundWinnerPlayerId = null;
@@ -1431,9 +1482,16 @@ function submitDeclarationShow(code, actor) {
   if (game.declarationSubmitted) return { ok: false, message: 'Declaration has already been submitted.' };
 
   const hand = game.handsByPlayerId[actor.playerId] || [];
-  if (hand.length !== 13) return { ok: false, message: 'A declaration must contain exactly 13 cards.' };
+  if (hand.length !== 13 || new Set(hand.map(c => String(c?.id ?? ""))).size !== 13 || hand.some(c=>c?.id == null)) {
+    game.declarationInterrupted = true;
+    return {ok:false,message:'The authoritative hand is not ready. No penalty was added.'};
+  }
 
   const verdict = validateDeclaration(hand, game.wildJoker);
+  if (!verdict.valid && !verdict.reason.startsWith('Need two sequences')) {
+    game.declarationInterrupted = true;
+    return {ok:false,message:'The server could not validate the deal. No penalty was added.'};
+  }
   game.declarationSubmitted = true;
   game.submittedScorePlayerIds.add(actor.playerId);
   game.scoreWindowStage = 'score';
@@ -1646,6 +1704,9 @@ function removePlayerAfterGrace(code, playerId) {
     syncDealerCrown(pendingGame);
     if(pendingGame.splitProposal)cancelSplit(code,'A split participant permanently left. The match continues.');
   }
+  if (pendingGame?.state === 'score_window' && pendingGame.scoreWindowStage === 'declare' && pendingGame.declarationPlayerId === playerId) {
+    resumeAfterWrongShow(code, playerId, 'declaration_interrupted');
+  }
   if (pendingGame?.state === 'score_window' && pendingGame.scoreWindowStage === 'score') {
     const key = timerKey(code, playerId);
     clearDisconnectTimer(code, playerId);
@@ -1670,8 +1731,8 @@ function removePlayerAfterGrace(code, playerId) {
         game.roundScoreSeats[playerId].left = true;
         if (game.roundParticipantPlayerIds?.includes(playerId) && !game.scoredPlayerIds?.has(playerId)) {
           // A disconnected seat in the declaration window still gets its hand scored.
-          const result = game.handsByPlayerId[playerId]?.length === 13 ? 'normal_loss' : 'middle_drop';
-          recordRoundScore(game, playerId, result);
+          const length = game.handsByPlayerId[playerId]?.length;
+          if (length === 13 || length === 14) recordRoundScore(game, playerId, length === 13 ? 'normal_loss' : 'middle_drop');
         }
       }
       game.players.splice(removedGameIndex, 1);
@@ -2165,7 +2226,7 @@ function scheduleGameStart(code) {
 }
 
 app.get('/', (req, res) => {
-res.json({ ok: true, service: 'Star Rummy multiplayer', version: '1.7.64', practiceScoringRevision:2, walletCredentialsConfigured:walletConfigurationStatus().configured, playBillingConfigured: billingConfigured(), playScoreLimit: 101, rejoinLockScore: 80, maxRejoins: 1, autoDropMissedTurns: autoDropThreshold(), rooms: Object.keys(rooms).length });
+res.json({ ok: true, service: 'Star Rummy multiplayer', version: '1.7.65', practiceScoringRevision:2, walletCredentialsConfigured:walletConfigurationStatus().configured, playBillingConfigured: billingConfigured(), playScoreLimit: 101, rejoinLockScore: 80, maxRejoins: 1, autoDropMissedTurns: autoDropThreshold(), rooms: Object.keys(rooms).length });
 });
 
 function scorePracticeSession(payload, now) {
@@ -2776,16 +2837,13 @@ io.on('connection', (socket) => {
     const code = normaliseCode(payload.code);
     const game = games[code];
     const actor = findGamePlayer(game, String(payload.playerId || "").trim(), socket.id);
-    ack?.(scoreAction(game, actor, payload, 'score', () => {
-      if (!scoreWindowRequiredPlayerIds(game).includes(actor.playerId) || !isRoundActive(game, actor)
-        || game.scoreWindowStage !== 'score' || Date.now() >= game.scoreWindowEndsAt
-        || game.handsByPlayerId[actor.playerId]?.length !== 13) return {ok:false, message:'This hand is not available for scoring.'};
-      if (!recordRoundScore(game, actor.playerId, 'normal_loss')) return {ok:false,message:'This score is already locked.'};
-      game.submittedScorePlayerIds.add(actor.playerId);
-      const roundResult = game.roundResultsByPlayerId[actor.playerId];
-      advanceScoreWindowTurn(code);
-      return {ok:true, submitted:true, roundResult, roundOver:game.state !== 'score_window', state:game.state};
-    }));
+    const finalized = actor && game.roundHistory?.find(round => round.roundNumber === Number(payload.roundNumber));
+    const roundResult = finalized?.players?.find(p => p.playerId === actor.playerId);
+    if (roundResult?.result === 'normal_loss' && !game.scoreActionReceipts?.has(JSON.stringify([Number(payload.roundNumber),actor.playerId,'score']))) {
+      ack?.({ok:true, submitted:true, roundResult, roundNumber:finalized.roundNumber, roundOver:true, state:game.state});
+      return;
+    }
+    ack?.(scoreAction(game, actor, payload, 'score', () => submitFollowingDeclaration(code, actor, '')));
   });
 
   socket.on('rejoin_game', (payload = {}, ack) => {
@@ -2955,6 +3013,10 @@ io.on('connection', (socket) => {
       player.connected = false;
       const gamePlayer = games[code]?.players.find((p) => p.playerId === player.playerId);
       if (gamePlayer) gamePlayer.connected = false;
+      const game = games[code];
+      if (game?.scoreWindowStage === 'declare' && game.declarationPlayerId === player.playerId) {
+        game.declarationInterrupted = true;
+      }
       emitRoomUpdate(code);
       broadcastGameState(code);
 

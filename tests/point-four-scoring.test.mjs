@@ -115,3 +115,36 @@ test('practice backend validates real cards and uses the same normal points, ign
   const special=scorePracticeRound({...payload,reason:'first_card_declaration'})
   assert.equal(special[1].roundScore,calculateFirstCardPenalty(raw94(),wild))
 })
+
+test('missing authoritative cards stall finalization without any partial score or 80-point fallback',()=>{
+  const h=harness(3)
+  h.game.handsByPlayerId.p1=low(5)
+  const missing=h.game.handsByPlayerId.p2
+  h.game.handsByPlayerId.p2=[]
+  const round=open(h)
+  const response=h.action(1,'submit_round_score',{roundNumber:round})
+  assert.equal(response.ok,false)
+  h.setNow(h.game.scoreWindowEndsAt+1)
+  h.api.finalizeScoreWindow('1234')
+  assert.notEqual(h.game.lastFinalizedRoundNumber,round)
+  assert.equal(h.game.roundHistory.length,0)
+  assert.equal(h.game.scoresByPlayerId.p1,0)
+  assert.equal(h.game.scoresByPlayerId.p2,0)
+  h.game.handsByPlayerId.p2=missing
+  h.api.finalizeScoreWindow('1234')
+  assert.equal(h.game.lastFinalizedRoundNumber,round)
+  assert.equal(h.game.roundHistory[0].players.find(p=>p.playerId==='p1').roundScore,5)
+})
+test('a declaration interrupted by loss of connection does not become a wrong show',()=>{
+  const h=harness(3)
+  h.game.turnIndex=0
+  h.game.handsByPlayerId.p0=[...raw94(),{id:'finish',rank:'A',suit:'D'}]
+  h.action(0,'begin_declare',{roundNumber:1,cardId:'finish'})
+  h.game.players[0].connected=false
+  h.game.declarationInterrupted=true
+  h.setNow(h.game.scoreWindowEndsAt+1)
+  h.api.finalizeScoreWindow('1234')
+  assert.equal(h.game.state,'playing')
+  assert.equal(h.game.scoresByPlayerId.p0,0)
+  assert.equal(h.game.droppedPlayerIds.has('p0'),false)
+})

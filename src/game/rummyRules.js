@@ -391,80 +391,98 @@ export function findDeclarationDiscard(hand, wildJoker = null) {
   return null
 }
 
-export function calculate101Penalty(hand, wildJoker = null) {
-  const cards = Array.isArray(hand) ? hand.filter(Boolean) : []
-  if (!cards.length) return 0
+function orderScoringMeld(cards, meld) {
+  if (!meld.sequence) return [...cards].sort((a, b) =>
+    Number(a.joker) - Number(b.joker) || String(a.suit).localeCompare(String(b.suit)))
+  const naturals = meld.pure ? cards : cards.filter(c => !c.joker)
+  const jokers = meld.pure ? [] : cards.filter(c => c.joker)
+  for (const aceHigh of [false, true]) {
+    const positions = new Map(naturals.map(c => [rankNumber(c.rank, aceHigh), c]))
+    const ranks = [...positions.keys()]
+    const start = Math.min(Math.min(...ranks), 15 - cards.length)
+    if (positions.size !== naturals.length || start < Math.max(1, Math.max(...ranks) - cards.length + 1)) continue
+    let joker = 0
+    const ordered = Array.from({length:cards.length}, (_,i) => positions.get(start+i) || jokers[joker++])
+    if (ordered.every(Boolean)) return ordered
+  }
+  return cards
+}
 
-  const points = cards.map(card => getCardPoints(card, wildJoker))
-  const totalPoints = points.reduce((sum, point) => sum + point, 0)
+// A single solver supplies both the charged points and the displayed groups.
+export function calculateHandBreakdown(hand, wildJoker = null, firstCardDeclaration = false) {
+  if (!Array.isArray(hand) || hand.length > 14 || !hasUniqueCardIds(hand)
+    || !hand.every(c => isPrintedJoker(c) || hasValidNaturalCardShape(c))) throw new TypeError('Invalid scoring hand.')
+  const cards = hand
+  const points = cards.map(c => getCardPoints(c, wildJoker))
+  const total = points.reduce((sum, n) => sum + n, 0)
   const melds = enumerateMelds(cards, wildJoker)
   const byCard = buildMeldIndex(cards, melds)
-  const fullMask = (1 << cards.length) - 1
-
-  // Before the second sequence exists, only a pure sequence is protected.
-  // Once two sequences (one pure) exist, every disjoint valid meld protects
-  // its cards. This mirrors the standard 13-card/101-pool life rules.
-  const bestSinglePure = melds.reduce((best, meld) => meld.pure ? Math.max(best, meld.coveredPoints) : best, 0)
-
-  const fullMemo = new Map()
-  function bestFullCoverage(mask, sequenceCount, hasPureSequence) {
-    if (mask === 0) return sequenceCount >= 2 && hasPureSequence ? 0 : Number.NEGATIVE_INFINITY
-    const key = `${mask}:${Math.min(sequenceCount, 2)}:${hasPureSequence ? 1 : 0}`
-    if (fullMemo.has(key)) return fullMemo.get(key)
-
-    let first = 0
-    while ((mask & (1 << first)) === 0) first += 1
-    let best = bestFullCoverage(mask ^ (1 << first), sequenceCount, hasPureSequence)
+  const all = (1 << cards.length) - 1
+  const size = new Uint8Array(all + 1)
+  for (let m = 1; m <= all; m++) size[m] = size[m >> 1] + (m & 1)
+  const empty = { points:0, count:0, mask:0, meld:null, tail:null }
+  const memo = new Map()
+  const better = (a, b) => !b || a.points > b.points || (a.points === b.points && a.count > b.count)
+  function search(mask, sequences = 0, pure = false) {
+    if (!mask) return firstCardDeclaration || (sequences >= 2 && pure) ? empty : null
+    const key = firstCardDeclaration ? mask : mask * 6 + sequences * 2 + Number(pure)
+    if (memo.has(key)) return memo.get(key)
+    const first = 31 - Math.clz32(mask & -mask)
+    let best = search(mask ^ (1 << first), sequences, pure)
     for (const meld of byCard[first]) {
       if ((meld.mask & mask) !== meld.mask) continue
-      const tail = bestFullCoverage(
-        mask ^ meld.mask,
-        Math.min(2, sequenceCount + (meld.sequence ? 1 : 0)),
-        hasPureSequence || meld.pure,
-      )
-      if (Number.isFinite(tail)) best = Math.max(best, meld.coveredPoints + tail)
+      const tail = search(mask ^ meld.mask, Math.min(2, sequences + Number(meld.sequence)), pure || meld.pure)
+      if (!tail) continue
+      const sum = meld.coveredPoints + tail.points
+      const count = size[meld.mask] + tail.count
+      if (!best || sum > best.points || (sum === best.points && count > best.count)) {
+        best = { points:sum, count, mask:meld.mask | tail.mask, meld, tail }
+      }
     }
-    fullMemo.set(key, best)
+    memo.set(key, best)
     return best
   }
+  let best = search(all)
+  if (!best) {
+    // Without a second disjoint sequence, only the best single pure life counts.
+    best = empty
+    for (const meld of melds) if (meld.pure) {
+      const candidate = { points:meld.coveredPoints, count:size[meld.mask], mask:meld.mask, meld, tail:empty }
+      if (better(candidate, best)) best = candidate
+    }
+  }
+  const typedCard = (card, i) => ({
+    id: card.id ?? i, rank:card.rank, suit:card.suit, points:points[i],
+    joker:isJokerCard(card, wildJoker), printedJoker:isPrintedJoker(card),
+  })
+  const renderedCards = cards.map(typedCard)
+  const groups = []
+  for (let node = best; node?.meld; node = node.tail) {
+    const group = renderedCards.filter((_, i) => node.meld.mask & (1 << i))
+    groups.push({type:node.meld.type, cards:orderScoringMeld(group, node.meld)})
+  }
+  const unprotectedCards = renderedCards.filter((_, i) => !(best.mask & (1 << i)))
+  let rawPenalty = Math.max(0, total - best.points)
+  let rule = firstCardDeclaration ? 'first_card_declaration' : 'normal_101'
+  if (firstCardDeclaration && cards.length && !melds.length) {
+    const rank = String(getWildJokerRank(wildJoker) || 'A')
+    const value = HIGH_CARDS.has(rank) ? 10 : Number(rank) || 0
+    rawPenalty = Math.max(0, 40 - value / 2 * renderedCards.filter(c => c.joker).length)
+    rule = 'first_card_no_meld'
+  }
+  return {rule, groups, unprotectedCards, rawPenalty, cappedPenalty:Math.min(80, rawPenalty)}
+}
 
-  const fullCoverage = bestFullCoverage(fullMask, 0, false)
-  const protectedPoints = Number.isFinite(fullCoverage) ? fullCoverage : bestSinglePure
-  return Math.min(80, Math.max(0, totalPoints - protectedPoints))
+export function calculate101Penalty(hand, wildJoker = null) {
+  return calculateHandBreakdown(hand || [], wildJoker).cappedPenalty
 }
 
 export function calculateFirstCardPenalty(hand, wildJoker = null) {
-  const cards = Array.isArray(hand) ? hand.filter(Boolean) : [];
-  if (!cards.length) return 0;
-  const melds = enumerateMelds(cards, wildJoker);
-  if (!melds.length) {
-    const jokers = cards.filter((card) => isJokerCard(card, wildJoker)).length;
-    const rank = String(getWildJokerRank(wildJoker) || 'A');
-    const value = HIGH_CARDS.has(rank) ? 10 : Number(rank) || 0;
-    return Math.max(0, 40 - value / 2 * jokers);
-  }
-  const byCard = buildMeldIndex(cards, melds);
-  const points = cards.map((card) => getCardPoints(card, wildJoker));
-  const memo = new Map();
-  function covered(mask) {
-    if (!mask) return 0;
-    if (memo.has(mask)) return memo.get(mask);
-    let first = 0;
-    while ((mask & (1 << first)) === 0) first += 1;
-    let best = covered(mask ^ (1 << first));
-    for (const meld of byCard[first]) {
-      if ((meld.mask & mask) === meld.mask) best = Math.max(best, meld.coveredPoints + covered(mask ^ meld.mask));
-    }
-    memo.set(mask, best);
-    return best;
-  }
-  const total = points.reduce((sum, point) => sum + point, 0);
-  return Math.min(80, Math.max(0, total - covered((1 << cards.length) - 1)));
+  return calculateHandBreakdown(hand || [], wildJoker, true).cappedPenalty
 }
 
 export function scoreUndeclaredHand(hand, wildJoker, firstCardDeclaration) {
-  const scoreHand = firstCardDeclaration ? calculateFirstCardPenalty : calculate101Penalty
-  return scoreHand(hand, wildJoker)
+  return calculateHandBreakdown(hand || [], wildJoker, firstCardDeclaration).cappedPenalty
 }
 
 export function refillTablePiles(deck, discardPile, shuffle) {
@@ -510,12 +528,14 @@ export function dealOrderAfterDealer(seatIds, dealerId) {
 }
 
 // Round points are capped before addition; a pool total is never capped.
-export function finalize101Score(previousScore, result, {hand, wildJoker, firstCardDeclaration} = {}) {
+export function finalize101Score(previousScore, result, {hand, wildJoker, firstCardDeclaration, includeBreakdown = false} = {}) {
   const fixed = { win: 0, valid_show: 0, wrong_show: 80, declaration_timeout: 80, first_drop: 20, middle_drop: 40 }
   if (result !== 'normal_loss' && !Object.hasOwn(fixed, result)) throw new TypeError('Unknown round result.')
-  const roundScore = result === 'normal_loss' ? scoreUndeclaredHand(hand, wildJoker, firstCardDeclaration) : fixed[result]
+  const breakdown = result === 'normal_loss' ? calculateHandBreakdown(hand, wildJoker, firstCardDeclaration)
+    : { rule:result, groups:[], unprotectedCards:[], rawPenalty:fixed[result], cappedPenalty:fixed[result] }
+  const roundScore = breakdown.cappedPenalty
   const totalScore = previousScore + roundScore
-  return { result, previousScore, roundScore, totalScore, eliminated: totalScore >= POOL_101.eliminationScore }
+  return { result, previousScore, roundScore, totalScore, eliminated: totalScore >= POOL_101.eliminationScore, ...(includeBreakdown ? { breakdown } : {}) }
 }
 
 // Practice hands are client-owned (no room or wallet state). Validate the cards
@@ -556,6 +576,6 @@ export function scorePracticeRound(input) {
     if (previousScore >= 101) return { playerId:p.playerId, result:'did_not_play', previousScore, roundScore:null, totalScore:previousScore, eliminated:true }
     const result = p === winner ? 'win' : p.action.endsWith('_drop') ? p.action : p.action === 'timed_out' ? 'declaration_timeout'
       : p.action === 'show' ? (validate101Declaration(p.hand, wildJoker).valid ? 'valid_show' : 'wrong_show') : 'normal_loss'
-    return { playerId:p.playerId, ...finalize101Score(previousScore, result, { hand:p.hand, wildJoker, firstCardDeclaration: reason === 'first_card_declaration' }) }
+    return { playerId:p.playerId, ...finalize101Score(previousScore, result, { hand:p.hand, wildJoker, includeBreakdown:true, firstCardDeclaration: reason === 'first_card_declaration' }) }
   })
 }
