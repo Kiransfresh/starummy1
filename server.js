@@ -8,7 +8,7 @@ import { publicPagesRouter } from './server/publicPages.js';
 import { billingConfigured, verifyAndCreditPlayPurchase } from './server/playBilling.js';
 import { roomFundingFailure, walletConfigurationStatus } from './server/firebaseCredentials.js';
 import { roomIdentityFailure } from './server/roomIdentityFailure.js';
-import { isPrintedJoker as ruleIsPrintedJoker, isJokerCard as ruleIsJokerCard, validate101Declaration, selectWildJokerIndex, finalize101Score, scorePracticeRound, refillTablePiles, takeClosedPileCard, rankedDropTurnId, validateScoreGroupIds } from './src/game/rummyRules.js';
+import { isPrintedJoker as ruleIsPrintedJoker, isJokerCard as ruleIsJokerCard, validate101Declaration, selectWildJokerIndex, finalize101Score, scorePracticeRound, refillTablePiles, takeClosedPileCard, rankedDropTurnId, validateScoreGroupIds, canFirstCardDeclare } from './src/game/rummyRules.js';
 
 
 function canTakeInitialOpenJoker(game, playerId) {
@@ -942,6 +942,17 @@ function scoreWindowRequiredPlayerIds(game) {
     .map((player) => player.playerId);
 }
 
+function isFirstCardDeclarationAvailable(game, playerId) {
+  const actor = game.players.find(player => player.playerId === playerId);
+  return !!actor && isRoundActive(game, actor) && canFirstCardDeclare({
+    playerId, openingPlayerId:game.firstTurnPlayerId,
+    turnPlayerId:game.players[game.turnIndex]?.playerId,
+    cardCount:game.handsByPlayerId[playerId]?.length,
+    roundStarted:acceptsTurnMoves(game),
+    drewAnyCard:(game.drawnPlayerIds?.size || 0) > 0,
+  });
+}
+
 function buildSnapshot(game, forPlayerId) {
   const playerMeta = game.players.map((p) => ({
     id: p.id,
@@ -1014,8 +1025,7 @@ function buildSnapshot(game, forPlayerId) {
     requiredScorePlayerIds: scoreWindowRequiredPlayerIds(game),
     submittedScorePlayerIds: [...(game.submittedScorePlayerIds || new Set())],
     declaredPlayerIds: [...(game.declaredPlayerIds || new Set())],
-    firstCardDeclarationAvailable: acceptsTurnMoves(game) && game.drawnPlayerIds?.size === 0
-      && (!game.firstTurnPlayerId || game.firstTurnPlayerId === forPlayerId),
+    firstCardDeclarationAvailable: isFirstCardDeclarationAvailable(game, forPlayerId),
     canPickInitialOpenJoker: canTakeInitialOpenJoker(game, forPlayerId),
     rejoinCandidatePlayerIds: game.state === 'round_over' ? [...(game.rejoinCandidatePlayerIds || [])] : [],
     rejoinStartingScore: game.state === 'round_over' && game.rejoinCandidatePlayerIds?.length ? rejoinStartingScore(game) : null,
@@ -1384,9 +1394,12 @@ function submitFollowingDeclaration(code, actor, cardId, groupIds, roundNumber) 
     winnerPlayerId:game.roundWinnerPlayerId, roundOver:game.state !== 'score_window', state:game.state};
 }
 
-function beginDeclarationWindow(code, actor, cardId) {
+function beginDeclarationWindow(code, actor, cardId, firstCardOnly = false) {
   const game = games[code];
   if (!game || !actor) return { ok: false, message: 'No active round was found.' };
+  if (firstCardOnly && (cardId || !isFirstCardDeclarationAvailable(game, actor.playerId))) {
+    return {ok:false, message:'Opening declaration is only for the first player before drawing, using all 13 cards.'};
+  }
   if (game.state === 'score_window' && game.scoreWindowStage === 'score') {
     if (!game.scoreWindowEndsAt || Date.now() >= game.scoreWindowEndsAt) {
       return { ok: false, message: 'The 30-second declaration window has expired.' };
@@ -1401,8 +1414,7 @@ function beginDeclarationWindow(code, actor, cardId) {
   }
 
   const hand = game.handsByPlayerId[actor.playerId] || [];
-  if (hand.length === 13 && !cardId && game.drawnPlayerIds.size === 0
-    && (!game.firstTurnPlayerId || actor.playerId === game.firstTurnPlayerId)) {
+  if (!cardId && isFirstCardDeclarationAvailable(game, actor.playerId)) {
     const verdict = validateDeclaration(hand, game.wildJoker);
     if (!verdict.valid) return { ok: false, message: `Initial 13 cards are not a valid declaration: ${verdict.reason}` };
     game.state = 'score_window';
@@ -2254,7 +2266,7 @@ function scheduleGameStart(code) {
 }
 
 app.get('/', (req, res) => {
-res.json({ ok: true, service: 'Star Rummy multiplayer', version: '1.7.69', practiceScoringRevision:3, walletCredentialsConfigured:walletConfigurationStatus().configured, playBillingConfigured: billingConfigured(), playScoreLimit: 101, rejoinLockScore: 80, maxRejoins: 1, autoDropMissedTurns: autoDropThreshold(), rooms: Object.keys(rooms).length });
+res.json({ ok: true, service: 'Star Rummy multiplayer', version: '1.7.70', practiceScoringRevision:4, walletCredentialsConfigured:walletConfigurationStatus().configured, playBillingConfigured: billingConfigured(), playScoreLimit: 101, rejoinLockScore: 80, maxRejoins: 1, autoDropMissedTurns: autoDropThreshold(), rooms: Object.keys(rooms).length });
 });
 
 function scorePracticeSession(payload, now) {
@@ -2841,7 +2853,7 @@ io.on('connection', (socket) => {
     const cardId = String(payload.cardId || '').trim();
     const game = games[code];
     const actor = findGamePlayer(game, playerId, socket.id);
-    const response = scoreAction(game, actor, payload, 'begin', () => beginDeclarationWindow(code, actor, cardId));
+    const response = scoreAction(game, actor, payload, payload.firstCard === true ? 'opening_show' : 'begin', () => beginDeclarationWindow(code, actor, cardId, payload.firstCard === true));
     if (!response.ok) socket.emit('game_error', response);
     ack?.(response);
   };

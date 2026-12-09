@@ -169,3 +169,37 @@ test('practice mirrors manual room grouping and an undeclared ready hand; Point 
   const badGroups=[groups[0],partial.slice(6,9).map(c=>c.id)]
   assert.equal(scorePracticeRound({...input,players:[input.players[0],{...input.players[1],groupIds:badGroups} ]})[1].breakdown.groups.length,1)
 })
+
+
+test('Point 5 only lets the round opener declare 13 original cards; remains separate from normal scoring',()=>{
+  const h=harness(3), g=h.game
+  g.firstTurnPlayerId='p0'; g.turnIndex=0
+  g.wildJoker={id:'wild',rank:'7',suit:'D'}
+  g.handsByPlayerId.p0=valid()
+  g.handsByPlayerId.p1=cards('AS 2H 3D 4S 5H 6D 8S 9H 10D JC QH KD 7C','noMeld')
+  g.handsByPlayerId.p2=cards('2C 3C 4C 9D 10D JD JS JC JH AS AD AC 5S','melded')
+  const roundNumber=g.roundNumber
+  assert.equal(h.api.buildSnapshot(g,'p0').firstCardDeclarationAvailable,true)
+  assert.equal(h.api.buildSnapshot(g,'p1').firstCardDeclarationAvailable,false)
+  assert.equal(h.action(1,'begin_declare',{roundNumber,firstCard:true}).ok,false)
+  g.drawnPlayerIds.add('p0')
+  assert.equal(h.action(0,'begin_declare',{roundNumber,firstCard:true}).ok,false)
+  g.drawnPlayerIds.clear()
+  assert.equal(h.action(0,'begin_declare',{roundNumber,firstCard:true,cardId:valid()[0].id}).ok,false)
+  const practice=scorePracticeRound({roundNumber:1,reason:'first_card_declaration',winnerPlayerId:'p0',wildJoker:g.wildJoker,
+    players:['p0','p1','p2'].map(playerId=>({playerId,hand:g.handsByPlayerId[playerId],previousScore:0,action:'none'}))})
+  assert.deepEqual(practice.map(p=>p.roundScore),[0,36.5,5])
+  const before=JSON.stringify([g.deck,g.discardPile,g.handsByPlayerId])
+  const opened=h.action(0,'begin_declare',{roundNumber,firstCard:true})
+  assert.equal(opened.firstCardDeclaration,true)
+  assert.equal(JSON.stringify([g.deck,g.discardPile,g.handsByPlayerId]),before)
+  assert.equal(h.action(0,'begin_declare',{roundNumber,firstCard:true}),opened)
+  assert.equal(h.action(1,'begin_declare',{roundNumber,firstCard:true}).ok,false)
+  const one=h.action(1,'submit_round_score',{roundNumber,groupIds:[]})
+  assert.equal(one.roundResult.roundScore,36.5)
+  assert.equal(one.roundResult.breakdown.rule,'first_card_no_meld')
+  const two=h.action(2,'submit_round_score',{roundNumber,groupIds:[]})
+  assert.equal(two.roundResult.roundScore,5)
+  assert.equal(g.roundHistory[0].reason,'first_card_declaration')
+  assert.equal(g.roundHistory[0].players.find(p=>p.playerId==='p0').roundScore,0)
+})

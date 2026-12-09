@@ -333,6 +333,13 @@ export function smartSort101Hand(hand, wildJoker = null) {
   }
 }
 
+
+/** Point 5 is offered once to the actual opener, independently of the open-deck joker. */
+export function canFirstCardDeclare({playerId, openingPlayerId, turnPlayerId, cardCount, roundStarted, drewAnyCard}) {
+  return roundStarted === true && playerId != null && playerId === openingPlayerId
+    && playerId === turnPlayerId && cardCount === 13 && drewAnyCard === false
+}
+
 export function validate101Declaration(hand, wildJoker = null) {
   if (!Array.isArray(hand) || hand.length !== 13) {
     return { valid: false, reason: 'A declaration must contain exactly 13 cards.' }
