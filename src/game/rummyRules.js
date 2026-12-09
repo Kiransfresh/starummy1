@@ -527,11 +527,56 @@ export function dealOrderAfterDealer(seatIds, dealerId) {
   return [...seatIds.slice(firstSeat), ...seatIds.slice(0, firstSeat)]
 }
 
+
+/** Accept only bounded, disjoint IDs owned by this hand, never client card values. */
+export function validateScoreGroupIds(groupIds, hand) {
+  if (!Array.isArray(groupIds) || groupIds.length > 14) throw new TypeError('Invalid scoring groups.')
+  const own = new Set(hand.map(card => String(card.id)))
+  const seen = new Set()
+  return groupIds.map(group => {
+    if (!Array.isArray(group) || group.length < 1 || group.length > 14) throw new TypeError('Invalid scoring group.')
+    return group.map(id => {
+      if (typeof id !== 'string' || !own.has(id) || seen.has(id)) throw new TypeError('Scoring groups must use each card in your hand at most once.')
+      seen.add(id)
+      return id
+    })
+  })
+}
+
+function scorePlayerGroups(hand, wildJoker, groupIds) {
+  const cards = hand.map(card => ({id:card.id, rank:card.rank, suit:card.suit, points:getCardPoints(card, wildJoker),
+    joker:isJokerCard(card, wildJoker), printedJoker:isPrintedJoker(card)}))
+  const byId = new Map(hand.map((card, i) => [String(card.id), i]))
+  const melds = validateScoreGroupIds(groupIds, hand).flatMap(ids => {
+    const indices = ids.map(id => byId.get(id))
+    const meld = evaluateMeld(indices.map(i => hand[i]), wildJoker)
+    return meld ? [{...meld, cards:orderScoringMeld(indices.map(i => cards[i]), meld)}] : []
+  })
+  const pure = melds.find(meld => meld.pure)
+  // Keep the existing life requirements, without moving cards between groups.
+  const eligible = !pure ? [] : melds.filter(meld => meld.sequence).length < 2 ? [pure] : melds
+  const protectedIds = new Set(eligible.flatMap(group => group.cards.map(card => card.id)))
+  const unprotectedCards = cards.filter(card => !protectedIds.has(card.id))
+  const rawPenalty = unprotectedCards.reduce((total, card) => total + card.points, 0)
+  return {rule:'player_groups', groups:eligible.map(({type,cards}) => ({type,cards})), unprotectedCards,
+    rawPenalty, cappedPenalty:Math.min(80, rawPenalty)}
+}
+
+function scoreOpponentHand(hand, wildJoker, firstCardDeclaration, declaredOpponent, groupIds) {
+  if (declaredOpponent && !firstCardDeclaration) {
+    if (validate101Declaration(hand, wildJoker).valid) {
+      return {...calculateHandBreakdown(hand, wildJoker), rule:'ready_undeclared', rawPenalty:2, cappedPenalty:2}
+    }
+    if (groupIds !== undefined) return scorePlayerGroups(hand, wildJoker, groupIds)
+  }
+  return calculateHandBreakdown(hand, wildJoker, firstCardDeclaration)
+}
+
 // Round points are capped before addition; a pool total is never capped.
-export function finalize101Score(previousScore, result, {hand, wildJoker, firstCardDeclaration, includeBreakdown = false} = {}) {
+export function finalize101Score(previousScore, result, {hand, wildJoker, firstCardDeclaration, declaredOpponent = false, groupIds, includeBreakdown = false} = {}) {
   const fixed = { win: 0, valid_show: 0, wrong_show: 80, declaration_timeout: 80, first_drop: 20, middle_drop: 40 }
   if (result !== 'normal_loss' && !Object.hasOwn(fixed, result)) throw new TypeError('Unknown round result.')
-  const breakdown = result === 'normal_loss' ? calculateHandBreakdown(hand, wildJoker, firstCardDeclaration)
+  const breakdown = result === 'normal_loss' ? scoreOpponentHand(hand, wildJoker, firstCardDeclaration, declaredOpponent, groupIds)
     : { rule:result, groups:[], unprotectedCards:[], rawPenalty:fixed[result], cappedPenalty:fixed[result] }
   const roundScore = breakdown.cappedPenalty
   const totalScore = previousScore + roundScore
@@ -565,6 +610,7 @@ export function scorePracticeRound(input) {
       || !Array.isArray(p.hand) || p.hand.length > 14 || !['none','first_drop','middle_drop','show','timed_out'].includes(p.action)) throw new TypeError('Invalid practice seat.')
     playerIds.add(p.playerId)
     p.hand.forEach(checkCard)
+    if (p.groupIds !== undefined) validateScoreGroupIds(p.groupIds, p.hand)
     if (p.previousScore < 101 && p.hand.length !== 13 && !(p.hand.length === 14 && p.action === 'middle_drop')) throw new TypeError('Invalid practice hand size.')
   }
   function inactive(p) { return p.previousScore >= 101 || p.action.endsWith('_drop') || p.action === 'timed_out' }
@@ -576,6 +622,6 @@ export function scorePracticeRound(input) {
     if (previousScore >= 101) return { playerId:p.playerId, result:'did_not_play', previousScore, roundScore:null, totalScore:previousScore, eliminated:true }
     const result = p === winner ? 'win' : p.action.endsWith('_drop') ? p.action : p.action === 'timed_out' ? 'declaration_timeout'
       : p.action === 'show' ? (validate101Declaration(p.hand, wildJoker).valid ? 'valid_show' : 'wrong_show') : 'normal_loss'
-    return { playerId:p.playerId, ...finalize101Score(previousScore, result, { hand:p.hand, wildJoker, includeBreakdown:true, firstCardDeclaration: reason === 'first_card_declaration' }) }
+    return { playerId:p.playerId, ...finalize101Score(previousScore, result, { hand:p.hand, wildJoker, includeBreakdown:true, firstCardDeclaration: reason === 'first_card_declaration', declaredOpponent:reason === 'valid_declaration', groupIds:p.groupIds }) }
   })
 }

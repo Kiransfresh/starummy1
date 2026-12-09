@@ -148,3 +148,24 @@ test('a declaration interrupted by loss of connection does not become a wrong sh
   assert.equal(h.game.scoresByPlayerId.p0,0)
   assert.equal(h.game.droppedPlayerIds.has('p0'),false)
 })
+
+test('practice mirrors manual room grouping and an undeclared ready hand; Point 5 is unchanged',()=>{
+  const h=harness(2)
+  const winner=cards('2S 3S 4S 5S 7H 8H 9H KS KD KC QS QD QC','w')
+  const ready=cards('2C 3C 4C 5C 7D 8D 9D JS JD JC AS AD AC','r')
+  const partial=cards('2C 3C 4C 7D 8D 9D JS JD JC AS AD AC 5H','p')
+  const groups=[partial.slice(0,3).map(c=>c.id),partial.slice(3,6).map(c=>c.id)]
+  const input={roundNumber:1,reason:'valid_declaration',winnerPlayerId:'w',wildJoker:wild,
+    players:[{playerId:'w',hand:winner,previousScore:0,action:'none'},{playerId:'l',hand:partial,groupIds:groups,previousScore:0,action:'none'}]}
+  const p1=h.action(0,'score_practice_round',{...input,sessionId:'practice-'+'d'.repeat(48)})
+  assert.equal(p1.players[1].roundScore,65)
+  assert.equal(p1.players[1].breakdown.groups.length,2)
+  const p2=scorePracticeRound({...input,players:[input.players[0],{...input.players[1],hand:ready,groupIds:[],previousScore:99}]})
+  assert.equal(p2[1].roundScore,2)
+  assert.equal(p2[1].totalScore,101)
+  assert.equal(p2[1].eliminated,true)
+  assert.equal(scorePracticeRound({...input,reason:'first_card_declaration'})[1].roundScore,calculateFirstCardPenalty(partial,wild))
+  assert.throws(()=>scorePracticeRound({...input,players:[input.players[0],{...input.players[1],groupIds:[...groups,groups[0]]}]}),/at most once/)
+  const badGroups=[groups[0],partial.slice(6,9).map(c=>c.id)]
+  assert.equal(scorePracticeRound({...input,players:[input.players[0],{...input.players[1],groupIds:badGroups} ]})[1].breakdown.groups.length,1)
+})
