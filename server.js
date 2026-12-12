@@ -489,7 +489,7 @@ function buildSplitOffer(game) {
   const remaining = eligibleRolePlayers(game);
   const pendingRejoin = game.rejoinEndsAt > Date.now() && rejoinCandidates(game).length > 0;
   if (!pending && !splitEligible(game, remaining, pendingRejoin)) return null;
-  const rules = normalizeSplitRules(game.splitRules);
+  const rules = normalizeSplitRules(pending?.automatic ? { ...game.splitRules, method:'equal' } : game.splitRules);
   const players = pending?.players || allocateSplitTokens(safePoolAmount(game), remaining.map(p=>({playerId:p.playerId,name:p.name,avatar:p.avatar,gender:p.gender,score:game.scoresByPlayerId[p.playerId] || 0})), rules);
   const confirmed = game.splitConfirmedPlayerIds || new Set();
   return {
@@ -501,7 +501,7 @@ function buildSplitOffer(game) {
     originTableSize:game.originTableSize, manualButton:rules.manualButton, autoPopup:rules.autoPopup, precision:rules.precision,
     settlementPending:!!game.settlementPending, locked:!!pending?.locked, error:game.settlementError || '',
     confirmedPlayerIds:players.filter(p=>confirmed.has(p.playerId)).map(p=>p.playerId),
-    requiresAllPlayers: true,
+    requiresAllPlayers: !pending?.automatic, automatic: !!pending?.automatic,
   };
 }
 
@@ -1204,9 +1204,21 @@ function finishRound(code, details = {}) {
   game.lastFinalizedRoundNumber = game.roundNumber;
 
   const remaining = eligibleRolePlayers(game);
-  game.rejoinCandidatePlayerIds = rejoinCandidates(game);
+  const finalPair = game.originTableSize === 6 && game.originPlayerCount === 6 && remaining.length === 2;
+  game.rejoinCandidatePlayerIds = finalPair ? [] : rejoinCandidates(game);
   game.rejoinEndsAt = game.rejoinCandidatePlayerIds.length ? Date.now() + ROUND_RESULT_SECONDS * 1000 : null;
-  if (remaining.length <= 1 && !game.rejoinCandidatePlayerIds.length) {
+  if (finalPair) {
+    game.state = 'finished';
+    game.winnerPlayerId = null;
+    if (game.nextRoundTimer) clearTimeout(game.nextRoundTimer);
+    game.nextRoundTimer = null;
+    if (rooms[code]) rooms[code].gameStartScheduled = false;
+    const rules = normalizeSplitRules({ ...game.splitRules, method:'equal' });
+    const poolAmount = safePoolAmount(game);
+    const players = allocateSplitTokens(poolAmount, remaining.map(p => ({ playerId:p.playerId,
+      name:p.name, avatar:p.avatar, gender:p.gender, score:game.scoresByPlayerId[p.playerId] || 0 })), rules);
+    game.splitProposal = { id:`${game.matchId}:final-pair`, players, poolAmount, automatic:true, locked:true, endsAt:null };
+  } else if (remaining.length <= 1 && !game.rejoinCandidatePlayerIds.length) {
     game.state = 'finished';
     game.winnerPlayerId = remaining[0]?.playerId || game.roundWinnerPlayerId || null;
     game.rejoinCandidatePlayerIds = [];
@@ -1218,15 +1230,17 @@ function finishRound(code, details = {}) {
   }
 
   syncDealerCrown(game);
-  game.lastRoundDetails = { ...details };
+  game.lastRoundDetails = finalPair ? { ...details, reason:'final_pair', message:'Two winners. The match is complete; the prize pool is split equally.' } : { ...details };
   game.splitOfferShownAt=buildSplitOffer(game) ? Date.now() : null;
   for (const player of game.players) {
     if (!player.connected || !player.id) continue;
-    io.to(player.id).emit('round_result', buildRoundResult(code, game, player.playerId, details));
+    io.to(player.id).emit('round_result', buildRoundResult(code, game, player.playerId, game.lastRoundDetails));
   }
   broadcastGameState(code);
 
-  // The split option is optional and must never trap active players on the
+  if (finalPair) void finalizeSplit(code);
+
+  // Earlier or smaller-table splits are optional and must never trap active players on the
   // result screen. Keep the offer visible during the normal result pause, but
   // automatically continue the game if all eligible players do not confirm it.
   // finalizeSplit() clears this timer when a split is accepted unanimously.
@@ -1639,11 +1653,12 @@ async function finalizeSplit(code) {
   if (!game || game.splitFinalized || game.settlementPending || !game.splitProposal) return false;
   const offer = buildSplitOffer(game);
   if (!offer) return false;
+  const proposal = game.splitProposal;
+  if (game.state !== (proposal.automatic ? 'finished' : 'round_over')) return false;
   const confirmed = game.splitConfirmedPlayerIds || new Set();
-  if (!offer.playerIds.every((playerId) => confirmed.has(playerId))) return false;
-  if (!game.splitProposal.locked && !offer.players.every(p=>p.connected)) return false;
-  if (!game.splitProposal.locked && offer.endsAt <= Date.now()) { cancelSplit(code,'Split expired. The match continues.'); return false; }
-  const proposal=game.splitProposal;
+  if (!proposal.automatic && !offer.playerIds.every((playerId) => confirmed.has(playerId))) return false;
+  if (!proposal.locked && !offer.players.every(p=>p.connected)) return false;
+  if (!proposal.locked && offer.endsAt <= Date.now()) { cancelSplit(code,'Split expired. The match continues.'); return false; }
   // Once unanimous agreement locks settlement, a network/credential error
   // must not resume gameplay: an ambiguous commit can only be retried using
   // the same persistent pool ID and allocation.
@@ -1655,7 +1670,7 @@ async function finalizeSplit(code) {
       const wallet=await loadPrizeWallet();
       const awards=offer.players.map(p=>({uid:game.players.find(x=>x.playerId===p.playerId)?.walletUid,playerId:p.playerId,tokens:p.tokens}));
       await wallet.settlePool(wallet.walletDb(),{matchId:game.matchId,kind:'split',awards,assertEligible:()=>{
-        if(games[code]!==game || game.splitProposal!==proposal || game.state!=='round_over') throw new Error('Split changed before settlement.');
+        if(games[code]!==game || game.splitProposal!==proposal || game.state!==(proposal.automatic ? 'finished' : 'round_over')) throw new Error('Split changed before settlement.');
       }});
     }
   } catch(error) {
@@ -1700,7 +1715,7 @@ async function finalizeSplit(code) {
   io.to(code).emit('split_finalized', { code, ...game.splitResult });
   game.lastRoundDetails = {
     reason: 'split_finalized',
-    message: 'All players agreed. The funded token pool has been distributed successfully.',
+    message: proposal.automatic ? 'Match complete. Two winners split the prize pool equally.' : 'All players agreed. The funded token pool has been distributed successfully.',
     roundWinnerPlayerId: game.roundWinnerPlayerId || null,
   };
   for (const player of game.players) {
@@ -1902,7 +1917,7 @@ function makeInitialGame(currentRoom, players) {
   return {
     players,
     matchId: currentRoom.fundingMatchId || `${Date.now()}-${Math.random().toString(36).slice(2)}`,
-    originTableSize:normaliseTableSize(currentRoom.tableSize),
+    originTableSize:normaliseTableSize(currentRoom.tableSize), originPlayerCount:players.length,
     splitRules:normalizeSplitRules(currentRoom.splitRules),
     splitRequestCount:0, splitRequestCountsByCount:{}, autoSplitShownKeys:new Set(), splitProposal:null, poolSettled:false, settlementPending:false, settlementError:null,
     entryFee: Math.max(0, Math.floor(Number(currentRoom.entryFee) || 0)),
@@ -2266,7 +2281,7 @@ function scheduleGameStart(code) {
 }
 
 app.get('/', (req, res) => {
-res.json({ ok: true, service: 'Star Rummy multiplayer', version: '1.7.70', practiceScoringRevision:4, walletCredentialsConfigured:walletConfigurationStatus().configured, playBillingConfigured: billingConfigured(), playScoreLimit: 101, rejoinLockScore: 80, maxRejoins: 1, autoDropMissedTurns: autoDropThreshold(), rooms: Object.keys(rooms).length });
+res.json({ ok: true, service: 'Star Rummy multiplayer', version: '1.7.71', finalPairSplitRevision:1, practiceScoringRevision:4, walletCredentialsConfigured:walletConfigurationStatus().configured, playBillingConfigured: billingConfigured(), playScoreLimit: 101, rejoinLockScore: 80, maxRejoins: 1, autoDropMissedTurns: autoDropThreshold(), rooms: Object.keys(rooms).length });
 });
 
 function scorePracticeSession(payload, now) {
@@ -2969,7 +2984,7 @@ io.on('connection', (socket) => {
     const code = normaliseCode(payload.code);
     const playerId = String(payload.playerId || '').trim();
     const game = games[code];
-    if (!game || game.state !== 'round_over' || game.splitFinalized || game.rejoinPaymentsPending || game.settlementPending || !game.splitProposal || payload.proposalId!==game.splitProposal.id) {
+    if (!game || !game.splitProposal || game.state !== (game.splitProposal.automatic ? 'finished' : 'round_over') || game.splitFinalized || game.rejoinPaymentsPending || game.settlementPending || payload.proposalId!==game.splitProposal.id) {
       ack?.({ ok: false, message: 'Split is not available right now.' });
       return;
     }
@@ -2994,7 +3009,12 @@ io.on('connection', (socket) => {
   socket.on('retry_prize_settlement', async (payload={},ack)=>{
     const code=normaliseCode(payload.code),game=games[code];
     if (!game || !findGamePlayer(game,String(payload.playerId || ''),socket.id) || game.state!=='finished' || game.splitFinalized) {ack?.({ok:false});return;}
-    await settleWinner(code);ack?.({ok:game.poolSettled,error:game.settlementError});
+    if (game.splitProposal?.automatic) {
+      const actor=findGamePlayer(game,String(payload.playerId || ''),socket.id);
+      if (!game.splitProposal.players.some(p=>p.playerId===actor.playerId)) { ack?.({ok:false}); return; }
+      await finalizeSplit(code);
+    } else { await settleWinner(code); }
+    ack?.({ok:game.poolSettled,error:game.settlementError});
   });
 
   socket.on('start_next_round', (payload = {}, ack) => {
