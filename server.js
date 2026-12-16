@@ -274,10 +274,28 @@ function eligibleRolePlayers(game) {
     && Number(game.scoresByPlayerId?.[player.playerId] ?? 0) < 101);
 }
 
+// Rejoin eligibility uses surviving seats, not table capacity or socket presence.
+function isRejoinLockedForFinalSeats(game) {
+  return eligibleRolePlayers(game).length <= 2;
+}
+
+function shouldReturnEliminatedPlayerToLobby(game, player) {
+  return !!player && !player.hasLeft && !player.removed && !player.permanentlyDisconnected
+    && player.isActive !== false && player.seatActive !== false
+    && isEliminated(game, player.playerId) && isRejoinLockedForFinalSeats(game)
+    && (game.state === 'round_over' || game.state === 'finished' || !!game.lastFinalizedRoundNumber);
+}
+
+function closeFinalSeatsRejoinWindow(game) {
+  if (!isRejoinLockedForFinalSeats(game)) return;
+  game.rejoinCandidatePlayerIds = [];
+  game.rejoinEndsAt = null;
+}
+
 function rejoinCandidates(game) {
   if (!game || game.state === 'finished' || game.splitFinalized) return [];
   const survivors = eligibleRolePlayers(game);
-  if (!survivors.length || survivors.some((player) => (game.scoresByPlayerId[player.playerId] || 0) >= REJOIN_LOCK_SCORE)) return [];
+  if (survivors.length <= 2 || survivors.some((player) => (game.scoresByPlayerId[player.playerId] || 0) >= REJOIN_LOCK_SCORE)) return [];
   return game.players.filter(player => isEliminated(game, player.playerId)
     && Number(game.rejoinCountByPlayerId?.[player.playerId] || 0) < MAX_REJOINS_PER_MATCH
     && !game.rejoinDeclinedPlayerIds?.has(player.playerId)
@@ -303,6 +321,7 @@ function rejoinOfferFor(game, playerId) {
   let reason = '';
   if (game.state === 'finished' || game.splitFinalized) reason = 'This match is complete.';
   else if (!player || player.hasLeft || player.removed || player.permanentlyDisconnected || player.isActive === false) reason = 'This seat has permanently left the table.';
+  else if (isEliminated(game, playerId) && isRejoinLockedForFinalSeats(game)) reason = 'Rejoin closes when two or fewer players remain.';
   else if (count >= MAX_REJOINS_PER_MATCH) reason = 'Your one rejoin opportunity has already been used.';
   else if (game.rejoinDeclinedPlayerIds?.has(playerId)) reason = 'You declined this rejoin opportunity.';
   else if (game.state !== 'round_over' || !game.rejoinEndsAt || Date.now() >= game.rejoinEndsAt) reason = 'The between-round rejoin window is closed.';
@@ -311,7 +330,8 @@ function rejoinOfferFor(game, playerId) {
   return { available: !reason, reason, currentScore: Number(game.scoresByPlayerId[playerId] || 0),
     score: reason ? null : rejoinStartingScore(game), fee: game.entryFee || 0,
     remaining: Math.max(0, MAX_REJOINS_PER_MATCH - count), endsAt: game.rejoinEndsAt || null,
-    status: player ? rejoinPlayerStatus(game, player) : 'left' };
+    status: player ? rejoinPlayerStatus(game, player) : 'left',
+    returnToLobby: shouldReturnEliminatedPlayerToLobby(game, player) };
 }
 
 async function loadRejoinWallet() { return import('./server/rejoinWallet.js'); }
@@ -404,7 +424,7 @@ async function confirmPaidRejoin(code, game, actor, idToken) {
   const receipt = await wallet.chargeRejoinTokens(details);
   // A socket disconnect is temporary, not a failure. A permanent exit after
   // committing is rolled back, without reactivating a left seat.
-  if (games[code] !== game || game.state !== 'round_over' || actor.hasLeft || actor.permanentlyDisconnected || actor.isActive === false) {
+  if (games[code] !== game || game.state !== 'round_over' || isRejoinLockedForFinalSeats(game) || actor.hasLeft || actor.permanentlyDisconnected || actor.isActive === false) {
     await wallet.refundRejoinTokens(details);
     throw new Error('Rejoin was cancelled; the token fee was refunded.');
   }
@@ -1221,6 +1241,8 @@ function finishRound(code, details = {}) {
   } else if (remaining.length <= 1 && !game.rejoinCandidatePlayerIds.length) {
     game.state = 'finished';
     game.winnerPlayerId = remaining[0]?.playerId || game.roundWinnerPlayerId || null;
+    if (game.nextRoundTimer) clearTimeout(game.nextRoundTimer);
+    game.nextRoundTimer = null;
     game.rejoinCandidatePlayerIds = [];
     game.rejoinEndsAt = null;
     if (rooms[code]) rooms[code].gameStartScheduled = false;
@@ -1811,6 +1833,7 @@ function removePlayerAfterGrace(code, playerId) {
             message: 'Round completed because no other active opponent remains.',
           });
         } else {
+          if (game.state === 'round_over') closeFinalSeatsRejoinWindow(game);
           if (game.state === 'round_over' && eligibleRolePlayers(game).length <= 1 && !rejoinCandidates(game).length && !game.rejoinPaymentsPending) {
             game.state = 'finished';
             game.winnerPlayerId = eligibleRolePlayers(game)[0]?.playerId || game.roundWinnerPlayerId || null;
@@ -2281,7 +2304,7 @@ function scheduleGameStart(code) {
 }
 
 app.get('/', (req, res) => {
-res.json({ ok: true, service: 'Star Rummy multiplayer', version: '1.7.71', finalPairSplitRevision:1, practiceScoringRevision:4, walletCredentialsConfigured:walletConfigurationStatus().configured, playBillingConfigured: billingConfigured(), playScoreLimit: 101, rejoinLockScore: 80, maxRejoins: 1, autoDropMissedTurns: autoDropThreshold(), rooms: Object.keys(rooms).length });
+res.json({ ok: true, service: 'Star Rummy multiplayer', version: '1.7.72', finalPairSplitRevision:1, finalSeatsRejoinRevision:1, practiceScoringRevision:4, walletCredentialsConfigured:walletConfigurationStatus().configured, playBillingConfigured: billingConfigured(), playScoreLimit: 101, rejoinLockScore: 80, maxRejoins: 1, autoDropMissedTurns: autoDropThreshold(), rooms: Object.keys(rooms).length });
 });
 
 function scorePracticeSession(payload, now) {
@@ -2918,7 +2941,10 @@ io.on('connection', (socket) => {
       ack?.({ ...game.confirmedRejoinsByPlayerId[actor.playerId], alreadyConfirmed: true });
       return;
     }
-    if (!game || !actor || actor.hasLeft || actor.isActive === false || actor.permanentlyDisconnected
+    if (actor && isEliminated(game, actor.playerId) && isRejoinLockedForFinalSeats(game)) {
+      ack?.({ ok: false, message: 'Rejoin closes when two or fewer players remain.', returnToLobby: true }); return;
+    }
+    if (!actor || actor.hasLeft || actor.isActive === false || actor.permanentlyDisconnected
       || game.state !== 'round_over' || !game.rejoinEndsAt || Date.now() >= game.rejoinEndsAt
       || !game.rejoinCandidatePlayerIds?.includes(actor.playerId) || !rejoinCandidates(game).includes(actor.playerId)) {
       ack?.({ ok: false, message: 'Rejoin is not available for this player or this round.' });
