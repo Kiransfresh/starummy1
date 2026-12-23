@@ -3,14 +3,14 @@ import { evaluateMeld, getCardPoints, isJokerCard, isPrintedJoker } from './rumm
 // Physical-card validation is separate from meld validity: two A-spades are
 // real cards, but they cannot both fill the same suit in a set.
 export function validTwoDeckCards(cards) {
-  if (!Array.isArray(cards) || cards.length > 108) return false
+  if (!Array.isArray(cards) || cards.length > 106) return false
   const copies = new Map(), ids = new Set()
   let printed = 0
   const suits = { S:'S', H:'H', D:'D', C:'C', '♠':'S', '♥':'H', '♦':'D', '♣':'C' }
   for (const card of cards) {
     if (!card || card.id == null || ids.has(String(card.id))) return false
     ids.add(String(card.id))
-    if (isPrintedJoker(card)) { if (++printed > 4) return false; continue }
+    if (isPrintedJoker(card)) { if (++printed > 2) return false; continue }
     if (!suits[card.suit] || !['A','2','3','4','5','6','7','8','9','10','J','Q','K'].includes(String(card.rank))) return false
     const key = `${card.rank}:${suits[card.suit]}`
     copies.set(key, (copies.get(key) || 0) + 1)

@@ -100,10 +100,10 @@ function buildDeck(offset = 0) {
     suit: 'JOKER',
     isJoker: true,
   });
-  deck.push({ id: `JKR_${offset}_2`, rank: 'JKR', suit: 'JOKER', isJoker: true });
   return deck;
 }
 
+// 2 x (52 cards + 1 printed joker) = 106 cards.
 function buildTwoDecks() {
   return [...buildDeck(0), ...buildDeck(100)];
 }
@@ -2304,7 +2304,7 @@ function scheduleGameStart(code) {
 }
 
 app.get('/', (req, res) => {
-res.json({ ok: true, service: 'Star Rummy multiplayer', version: '1.7.72', finalPairSplitRevision:1, finalSeatsRejoinRevision:1, practiceScoringRevision:4, walletCredentialsConfigured:walletConfigurationStatus().configured, playBillingConfigured: billingConfigured(), playScoreLimit: 101, rejoinLockScore: 80, maxRejoins: 1, autoDropMissedTurns: autoDropThreshold(), rooms: Object.keys(rooms).length });
+res.json({ ok: true, service: 'Star Rummy multiplayer', version: '1.7.72', deckSize:buildTwoDecks().length, finalPairSplitRevision:1, finalSeatsRejoinRevision:1, practiceScoringRevision:4, walletCredentialsConfigured:walletConfigurationStatus().configured, playBillingConfigured: billingConfigured(), playScoreLimit: 101, rejoinLockScore: 80, maxRejoins: 1, autoDropMissedTurns: autoDropThreshold(), rooms: Object.keys(rooms).length });
 });
 
 function scorePracticeSession(payload, now) {

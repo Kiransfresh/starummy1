@@ -25,10 +25,8 @@ export function createDeck() {
         })
       }
     }
-    // Printed joker
-    for (let j = 0; j < 2; j++) {
-      deck.push({ id: `JOKER_${d}_${j}`, suit: '🃏', rank: 'JKR', value: 0, isJoker: true, isWildJoker: false, color: 'black' })
-    }
+    // One printed joker per deck: 2 x (52 + 1) = 106 cards.
+    deck.push({ id: `JOKER_${d}_0`, suit: '🃏', rank: 'JKR', value: 0, isJoker: true, isWildJoker: false, color: 'black' })
   }
   return deck
 }
